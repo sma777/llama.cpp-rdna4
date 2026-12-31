@@ -6596,14 +6596,27 @@ static struct ggml_tensor * ggml_gated_delta_net_impl(
     GGML_ASSERT(beta->type == GGML_TYPE_F32);
     GGML_ASSERT(state->type == GGML_TYPE_F32);
 
-    const int64_t S_v      = v->ne[0];
-    const int64_t H        = v->ne[1];
-    const int64_t n_tokens = v->ne[2];
-    const int64_t n_seqs   = v->ne[3];
+    const int64_t S_v      = state->ne[0];
+    const int64_t H        = state->ne[2];
+    const int64_t n_tokens = beta->ne[2];
+    const int64_t n_seqs   = state->ne[3];
 
     // gate: scalar [1, H, T, B] or vector [S_v, H, T, B] (KDA)
     GGML_ASSERT(g->ne[0] == 1 || g->ne[0] == S_v);
     GGML_ASSERT(beta->ne[0] == 1);
+    GGML_ASSERT(beta->ne[1] == H && beta->ne[3] == n_seqs);
+    GGML_ASSERT(g->ne[1] == H && g->ne[2] == n_tokens && g->ne[3] == n_seqs);
+
+    // k: [S_v, H_k, n_tokens, n_seqs_q]; q: same shape or compact Householder r=3 [S_v, H_k, n_tokens/3, n_seqs_q]
+    GGML_ASSERT(k->ne[0] == S_v && k->ne[2] == n_tokens);
+    GGML_ASSERT(q->ne[0] == S_v && q->ne[1] == k->ne[1] && q->ne[3] == k->ne[3]);
+    GGML_ASSERT(q->ne[2] == n_tokens || (n_tokens % 3 == 0 && q->ne[2] * 3 == n_tokens));
+
+    // v: [S_v or v_active, H, n_tokens, n_seqs] or single-seq packed Householder r=3 [v_active, H, 3, n_tokens/3]
+    GGML_ASSERT(v->ne[0] == S_v || (v->ne[0] > 0 && v->ne[0] < S_v && v->ne[0] % 32 == 0));
+    GGML_ASSERT(v->ne[1] == H);
+    GGML_ASSERT((v->ne[2] == n_tokens && v->ne[3] == n_seqs) ||
+                (n_seqs == 1 && n_tokens % 3 == 0 && v->ne[2] == 3 && v->ne[3] * 3 == n_tokens));
 
     // state holds the initial state s0 only: [S_v, S_v, H, n_seqs]. K (snapshot slot count) is an op param.
     GGML_ASSERT(state->ne[0] == S_v);
@@ -6712,6 +6725,40 @@ struct ggml_tensor * ggml_lightning_indexer(
     result->src[1] = k;
     result->src[2] = weights;
     result->src[3] = mask;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_lightning_indexer_meta(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * weights,
+        struct ggml_tensor  * cell_meta,
+        struct ggml_tensor  * query_meta) {
+
+    GGML_ASSERT(         q->type == GGML_TYPE_F32);
+    GGML_ASSERT(   weights->type == GGML_TYPE_F32);
+    GGML_ASSERT( cell_meta->type == GGML_TYPE_I32);
+    GGML_ASSERT(query_meta->type == GGML_TYPE_I32);
+    GGML_ASSERT(        q->ne[0] == k->ne[0]);
+    GGML_ASSERT(        q->ne[1] == weights->ne[0]);
+    GGML_ASSERT(        k->ne[1] == 1);
+    GGML_ASSERT(        q->ne[2] == weights->ne[1]);
+    GGML_ASSERT(  weights->ne[2] == 1);
+    GGML_ASSERT(        q->ne[3] == 1 && k->ne[3] == 1 && weights->ne[3] == 1);
+    GGML_ASSERT( cell_meta->ne[0] == 4 && cell_meta->ne[1] == k->ne[2]);
+    GGML_ASSERT(query_meta->ne[0] == 2 && query_meta->ne[1] == q->ne[2]);
+
+    int64_t ne[4] = { k->ne[2], q->ne[2], 1, q->ne[3] };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
+
+    result->op     = GGML_OP_LIGHTNING_INDEXER;
+    result->src[0] = q;
+    result->src[1] = k;
+    result->src[2] = weights;
+    result->src[3] = cell_meta;
+    result->src[4] = query_meta;
 
     return result;
 }

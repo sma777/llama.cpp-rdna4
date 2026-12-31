@@ -93,6 +93,9 @@ public:
     // returns the number of experts copied, 0 if expert e is not in the cache
     int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last);
 
+    // for chunked streaming ring: expose device bank pointer and host slot map for direct D2D cache hits
+    bool get_host_bank_lookup(ggml_backend_t backend, const ggml_tensor * w, void ** bank_data, const int32_t ** slot_map, int32_t * n_slots) const;
+
     // for large batches: queue an upload of size bytes at offset of the host experts w to the copy dst of w with direct I/O
     // returns false if direct I/O is not used for w
     bool upload_experts(const ggml_tensor * w, ggml_tensor * dst, size_t offset, size_t size);
@@ -101,6 +104,9 @@ public:
     void flush_uploads(ggml_backend_t backend);
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
+
+    // count the tokens of an ubatch that ran, for the uploads per token in the statistics
+    void count_tokens(uint32_t n_tokens);
 
     // fill the empty slots of every group with whole layers, front to back, until each group is full, once, after borrowing
     // LLAMA_MOE_CACHE_WARMUP=0 disables it

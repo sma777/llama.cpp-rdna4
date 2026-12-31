@@ -1,6 +1,7 @@
 #include "common-context.cuh"
 #include "common-launch.cuh"
 #include "internal-ops.cuh"
+#include "top-k.cuh"
 #include "top-k-mask.cuh"
 
 #include <algorithm>
@@ -62,11 +63,16 @@ static void ggml_cuda_internal_saxpy(ggml_backend_cuda_context & ctx, ggml_tenso
 //   carry    I32 [n_layer]: fraction of a miss that each layer carries to its next assign with a share, in 1/65536
 // the kernels read host memory at its host address and use warps of 32 lanes
 // tests/test-moe-cache-ops.cpp has a reference of the ops on the host
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#if !defined(GGML_USE_MUSA)
 #define GGML_CUDA_INTERNAL_CACHE_OPS
 
 #define CUDA_CACHE_BLOCK_SIZE 256
-#define CUDA_CACHE_FILL_BLOCKS 2
+#if defined(GGML_USE_HIP)
+#define CUDA_CACHE_FILL_BLOCKS_DEFAULT 16
+#else
+#define CUDA_CACHE_FILL_BLOCKS_DEFAULT 2
+#endif
+#define CUDA_CACHE_FILL_BLOCKS CUDA_CACHE_FILL_BLOCKS_DEFAULT
 #define CUDA_CACHE_FILL_STREAMS 3 // side streams of the copies, the one after them is for the book ops, the last one for the host calls
 #define CUDA_CACHE_MAX_SMEM (32*1024)
 #define CUDA_CACHE_SHARE_MAX_TOKENS 8 // tokens of an assign with a share
@@ -205,22 +211,23 @@ static __device__ int32_t cache_victim(const cache_state & st, const int il, con
             }
         }
     }
-    const unsigned int m = __ballot_sync(0xffffffff, empty);
+    constexpr ggml_cuda_thread_mask_t mask32 = 0xffffffffu;
+    const unsigned int m = (unsigned int) __ballot_sync(mask32, empty);
     if (m != 0) {
-        return __shfl_sync(0xffffffff, s, __ffs(m) - 1, WARP_SIZE);
+        return __shfl_sync(mask32, s, __ffs(m) - 1, WARP_SIZE);
     }
     // the max score, the lower class on ties
     int src = lane;
 #pragma unroll
     for (int offset = WARP_SIZE/2; offset > 0; offset >>= 1) {
-        const int64_t score_o = __shfl_xor_sync(0xffffffff, score, offset, WARP_SIZE);
-        const int     src_o   = __shfl_xor_sync(0xffffffff, src,   offset, WARP_SIZE);
+        const int64_t score_o = __shfl_xor_sync(mask32, score, offset, WARP_SIZE);
+        const int     src_o   = __shfl_xor_sync(mask32, src,   offset, WARP_SIZE);
         if (score_o > score || (score_o == score && src_o < src)) {
             score = score_o;
             src   = src_o;
         }
     }
-    s = __shfl_sync(0xffffffff, s, src, WARP_SIZE);
+    s = __shfl_sync(mask32, s, src, WARP_SIZE);
     return score < 0 ? -1 : s;
 }
 
@@ -248,7 +255,11 @@ static __global__ void cache_assign(
 
     // the kernels between two layers evict the lists from the caches, load them in parallel before the serial updates
     for (int i = 32*threadIdx.x; i < 4*st.n_slots + 2*st.n_class; i += 32*blockDim.x) {
+#if defined(GGML_USE_HIP)
+        __builtin_prefetch(st.key_of + i, 0, 3);
+#else
         asm volatile("prefetch.global.L1 [%0];" :: "l"(st.key_of + i));
+#endif
     }
 
     for (int e = threadIdx.x; e < st.n_expert; e += blockDim.x) {
@@ -456,6 +467,11 @@ static size_t ggml_cuda_internal_cache_assign_smem(const ggml_tensor * op) {
 }
 
 static bool ggml_cuda_internal_cache_assign_supported(const ggml_tensor * op) {
+#ifdef GGML_USE_HIP
+    if (ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size != 32) {
+        return false;
+    }
+#endif
     const ggml_tensor * ids = op->src[0];
     if (ids == nullptr || op->src[1] == nullptr || !cache_state_supported(op, op->src[1], op->src[2], op->src[3], op->src[4], op->src[5], op->src[6])) {
         return false;
@@ -493,7 +509,8 @@ static void ggml_cuda_internal_cache_assign(ggml_backend_cuda_context & ctx, ggm
         (uint32_t) dst->op_params[GGML_INTERNAL_OP_PARAMS + 3], (int) dst->op_params[GGML_INTERNAL_OP_PARAMS + 4]);
 }
 
-// few blocks: the source is read over the bus, more loads in flight do not make it faster
+// few blocks on CUDA; on HIP/RDNA4 more blocks help hide PCIe latency (tunable via LLAMA_MOE_CACHE_FILL_BLOCKS / LLAMA_MOE_CACHE_FILL_NT)
+template <bool nontemporal>
 static __global__ void cache_fill(
         const int32_t * fills_ptr, const char * host_ptr, char * dst_ptr, const int n, const int64_t row_size) {
     const int32_t * GGML_CUDA_RESTRICT fills = fills_ptr;
@@ -505,6 +522,31 @@ static __global__ void cache_fill(
 
     const int64_t i0 = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
     const int64_t di = (int64_t) gridDim.x*blockDim.x;
+
+    auto load4 = [](const int4 * p) -> int4 {
+#if defined(GGML_USE_HIP)
+        if constexpr (nontemporal) {
+            return make_int4(
+                __builtin_nontemporal_load(&p->x),
+                __builtin_nontemporal_load(&p->y),
+                __builtin_nontemporal_load(&p->z),
+                __builtin_nontemporal_load(&p->w));
+        }
+#endif
+        return *p;
+    };
+    auto store4 = [](int4 * p, const int4 v) {
+#if defined(GGML_USE_HIP)
+        if constexpr (nontemporal) {
+            __builtin_nontemporal_store(v.x, &p->x);
+            __builtin_nontemporal_store(v.y, &p->y);
+            __builtin_nontemporal_store(v.z, &p->z);
+            __builtin_nontemporal_store(v.w, &p->w);
+            return;
+        }
+#endif
+        *p = v;
+    };
 
     for (int k = 0; k < n; ++k) {
         const int32_t src_row = fills[n + k];
@@ -522,23 +564,45 @@ static __global__ void cache_fill(
             int64_t i = i0;
             // several loads in flight
             for (; i + 3*di < n_vec; i += 4*di) {
-                const int4 a0 = s4[i + 0*di];
-                const int4 a1 = s4[i + 1*di];
-                const int4 a2 = s4[i + 2*di];
-                const int4 a3 = s4[i + 3*di];
-                d4[i + 0*di] = a0;
-                d4[i + 1*di] = a1;
-                d4[i + 2*di] = a2;
-                d4[i + 3*di] = a3;
+                const int4 a0 = load4(s4 + i + 0*di);
+                const int4 a1 = load4(s4 + i + 1*di);
+                const int4 a2 = load4(s4 + i + 2*di);
+                const int4 a3 = load4(s4 + i + 3*di);
+                store4(d4 + i + 0*di, a0);
+                store4(d4 + i + 1*di, a1);
+                store4(d4 + i + 2*di, a2);
+                store4(d4 + i + 3*di, a3);
             }
             for (; i < n_vec; i += di) {
-                d4[i] = s4[i];
+                store4(d4 + i, load4(s4 + i));
             }
         }
         for (int64_t i = 16*n_vec + i0; i < row_size; i += di) {
             d[i] = s[i];
         }
     }
+}
+
+static int cache_fill_blocks_config() {
+    static const int blocks = []() {
+        const char * env = std::getenv("LLAMA_MOE_CACHE_FILL_BLOCKS");
+        if (env != nullptr && env[0] != '\0') {
+            const int v = std::atoi(env);
+            if (v >= 1 && v <= 128) {
+                return v;
+            }
+        }
+        return CUDA_CACHE_FILL_BLOCKS;
+    }();
+    return blocks;
+}
+
+static bool cache_fill_nontemporal_config() {
+    static const bool nt = []() {
+        const char * env = std::getenv("LLAMA_MOE_CACHE_FILL_NT");
+        return env != nullptr && env[0] != '\0' && std::atoi(env) != 0;
+    }();
+    return nt;
 }
 
 // ggml_internal_cache_fill: copy rows from host memory to rows of a tensor
@@ -629,9 +693,14 @@ static void ggml_cuda_internal_cache_fill(ggml_backend_cuda_context & ctx, ggml_
     as.fills.push_back(dst);
 
     // the result is the list, in place
-    const ggml_cuda_kernel_launch_params launch_params(dim3(CUDA_CACHE_FILL_BLOCKS), dim3(CUDA_CACHE_BLOCK_SIZE), 0, side);
-    ggml_cuda_kernel_launch(cache_fill, launch_params,
-        (const int32_t *) dst->data, host, (char *) rows->data, (int) dst->ne[0], (int64_t) rows->nb[dim]);
+    const ggml_cuda_kernel_launch_params launch_params(dim3(cache_fill_blocks_config()), dim3(CUDA_CACHE_BLOCK_SIZE), 0, side);
+    if (cache_fill_nontemporal_config()) {
+        ggml_cuda_kernel_launch(cache_fill<true>, launch_params,
+            (const int32_t *) dst->data, host, (char *) rows->data, (int) dst->ne[0], (int64_t) rows->nb[dim]);
+    } else {
+        ggml_cuda_kernel_launch(cache_fill<false>, launch_params,
+            (const int32_t *) dst->data, host, (char *) rows->data, (int) dst->ne[0], (int64_t) rows->nb[dim]);
+    }
 }
 
 // ggml_internal_cache_book: the part of ggml_internal_cache_assign that its result does not need, in place on lru:
@@ -639,6 +708,11 @@ static void ggml_cuda_internal_cache_fill(ggml_backend_cuda_context & ctx, ggml_
 // args: lru, the result of the assign (not read), crf, last_use, clock, decay
 // params: layer, n_slots, n_class
 static bool ggml_cuda_internal_cache_book_supported(const ggml_tensor * op) {
+#ifdef GGML_USE_HIP
+    if (ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size != 32) {
+        return false;
+    }
+#endif
     return cache_state_supported(op, nullptr, op->src[0], op->src[2], op->src[3], op->src[4], op->src[5]) &&
         op->type == GGML_TYPE_I32 && ggml_is_contiguous(op);
 }
@@ -974,7 +1048,7 @@ static bool host_reads_call(const ggml_cuda_internal_async & as, const ggml_tens
     }
     return false;
 }
-#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#endif // !defined(GGML_USE_MUSA)
 
 ggml_cuda_internal_async::~ggml_cuda_internal_async() {
     if (event != nullptr) {
@@ -1310,6 +1384,151 @@ void ggml_cuda_internal_async_reorder(ggml_cgraph * cgraph) {
 #endif
 }
 
+// split selected expert ids into GPU ([0, e_split)) or CPU ([e_split, n_expert)) partition, writing -1 for the other side
+static __global__ void moe_split_ids_kernel(
+        const char * __restrict__ src_b,
+        int32_t * __restrict__ dst,
+        int64_t ne0, int64_t ne1, int64_t ne2, int64_t n,
+        size_t nb0, size_t nb1, size_t nb2, size_t nb3,
+        int32_t e_split,
+        int32_t is_cpu) {
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) {
+        const int64_t i0 = idx % ne0;
+        const int64_t t1 = idx / ne0;
+        const int64_t i1 = t1 % ne1;
+        const int64_t t2 = t1 / ne1;
+        const int64_t i2 = t2 % ne2;
+        const int64_t i3 = t2 / ne2;
+        const int32_t id = *(const int32_t *) (src_b + i0*nb0 + i1*nb1 + i2*nb2 + i3*nb3);
+        const bool keep = id >= 0 && (is_cpu ? (id >= e_split) : (id < e_split));
+        dst[idx] = keep ? id : -1;
+    }
+}
+
+static bool ggml_cuda_internal_moe_split_ids_supported(const ggml_tensor * op) {
+    return op->src[0] != nullptr && op->src[0]->type == GGML_TYPE_I32 && op->type == GGML_TYPE_I32 &&
+        ggml_is_contiguous(op) && ggml_are_same_shape(op->src[0], op);
+}
+
+static void ggml_cuda_internal_moe_split_ids(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * src = dst->src[0];
+    const int64_t n         = ggml_nelements(dst);
+    const int32_t e_split   = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 0);
+    const int32_t is_cpu    = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 1);
+    const int block_size    = 256;
+    const dim3 grid_dims((n + block_size - 1) / block_size, 1, 1);
+    const dim3 block_dims(block_size, 1, 1);
+    const ggml_cuda_kernel_launch_params lp(grid_dims, block_dims, 0, ctx.stream());
+    ggml_cuda_kernel_launch(moe_split_ids_kernel, lp,
+            (const char *) src->data, (int32_t *) dst->data,
+            dst->ne[0], dst->ne[1], dst->ne[2], n,
+            src->nb[0], src->nb[1], src->nb[2], src->nb[3],
+            e_split, is_cpu);
+}
+
+// Filter top-k index picks against score > -INFINITY so score tensors can be freed before grouping.
+static __global__ void top_k_filter_live_kernel(
+        const int32_t * __restrict__ top_k,
+        const float   * __restrict__ score,
+        int32_t       * __restrict__ dst,
+        int64_t n_top, int64_t ne1, int64_t n_kv,
+        int64_t sk0, int64_t sk1, int64_t ss0, int64_t ss1) {
+    ggml_cuda_pdl_lc();
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t total = n_top * ne1;
+    ggml_cuda_pdl_sync();
+    if (idx < total) {
+        const int64_t k  = idx % n_top;
+        const int64_t i1 = idx / n_top;
+        const int32_t p  = top_k[k * sk0 + i1 * sk1];
+        const bool live  = p >= 0 && p < n_kv && score[p * ss0 + i1 * ss1] > -INFINITY;
+        dst[idx] = live ? p : -1;
+    }
+}
+
+static bool ggml_cuda_internal_top_k_filter_live_supported(const ggml_tensor * op) {
+    return op->src[0] != nullptr && op->src[1] != nullptr &&
+        op->src[0]->type == GGML_TYPE_I32 && op->src[1]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_I32 &&
+        ggml_is_contiguous(op) && op->ne[2] == 1 && op->ne[3] == 1;
+}
+
+static void ggml_cuda_internal_top_k_filter_live(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * top_k = dst->src[0];
+    const ggml_tensor * score = dst->src[1];
+    const int64_t n_top = dst->ne[0];
+    const int64_t ne1   = dst->ne[1];
+    const int64_t n_kv  = score->ne[0];
+    const int64_t total = n_top * ne1;
+    const int bs = 256;
+    const ggml_cuda_kernel_launch_params lp(dim3((total + bs - 1) / bs, 1, 1), dim3(bs, 1, 1), 0, ctx.stream());
+    ggml_cuda_kernel_launch(top_k_filter_live_kernel, lp,
+            (const int32_t *) top_k->data, (const float *) score->data, (int32_t *) dst->data,
+            n_top, ne1, n_kv,
+            top_k->nb[0] / sizeof(int32_t), top_k->nb[1] / sizeof(int32_t),
+            score->nb[0] / sizeof(float),   score->nb[1] / sizeof(float));
+}
+
+// Multi-way (up to 8-way) dim-1 concatenation for contiguous I32 [ne0, ne1_k] tensors.
+// Replaces 6-level binary concat trees (1,095 calls / 96 ms) with 2 levels (9 calls / ~3 ms).
+struct concat_dim1_8_ptrs {
+    const int32_t * p[8];
+    int64_t         off[9]; // exclusive prefix sum of ne1 per input
+    int             n_src;
+};
+
+static __global__ void concat_dim1_8_i32_kernel(
+        concat_dim1_8_ptrs args,
+        int32_t * __restrict__ dst,
+        int64_t ne0, int64_t ne1_total) {
+    ggml_cuda_pdl_lc();
+    const int64_t i1 = blockIdx.y;
+    if (i1 >= ne1_total) {
+        return;
+    }
+    int s = 0;
+    while (s + 1 < args.n_src && i1 >= args.off[s + 1]) {
+        s++;
+    }
+    const int32_t * src_row = args.p[s] + (i1 - args.off[s]) * ne0;
+    int32_t       * dst_row = dst + i1 * ne0;
+    const int64_t i0 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    ggml_cuda_pdl_sync();
+    if (i0 < ne0) {
+        dst_row[i0] = src_row[i0];
+    }
+}
+
+static bool ggml_cuda_internal_concat_dim1_n_supported(const ggml_tensor * op) {
+    if (op->type != GGML_TYPE_I32 || !ggml_is_contiguous(op) || op->ne[2] != 1 || op->ne[3] != 1) {
+        return false;
+    }
+    int n_src = 0;
+    for (int i = 0; i < 8 && op->src[i] != nullptr; ++i) {
+        if (op->src[i]->type != GGML_TYPE_I32 || !ggml_is_contiguous(op->src[i]) || op->src[i]->ne[0] != op->ne[0]) {
+            return false;
+        }
+        n_src++;
+    }
+    return n_src >= 2;
+}
+
+static void ggml_cuda_internal_concat_dim1_n(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    concat_dim1_8_ptrs args = {};
+    args.off[0] = 0;
+    for (int i = 0; i < 8 && dst->src[i] != nullptr; ++i) {
+        args.p[i]       = (const int32_t *) dst->src[i]->data;
+        args.off[i + 1] = args.off[i] + dst->src[i]->ne[1];
+        args.n_src++;
+    }
+    const int64_t ne0 = dst->ne[0];
+    const int64_t ne1 = dst->ne[1];
+    const int bs = 256;
+    const dim3 grid_dims((ne0 + bs - 1) / bs, ne1, 1);
+    const ggml_cuda_kernel_launch_params lp(grid_dims, dim3(bs, 1, 1), 0, ctx.stream());
+    ggml_cuda_kernel_launch(concat_dim1_8_i32_kernel, lp, args, (int32_t *) dst->data, ne0, ne1);
+}
+
 // see ggml_compute_forward_top_k_rows: top_k, score, blocks, extra -> cell lists (I32) or their masks (F16, F32)
 static bool ggml_cuda_internal_top_k_rows_supported(const ggml_tensor * op) {
     return op->src[0] != nullptr && op->src[0]->type == GGML_TYPE_I32 &&
@@ -1322,9 +1541,49 @@ struct ggml_cuda_internal_op {
     void (*forward)(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 };
 
+// Derive F16 visibility mask directly from I32 sel_rows for n_group == 1 (eliminates duplicate LDS bitonic sort).
+static __global__ void top_k_rows_to_mask_f16_kernel(
+        const int32_t * __restrict__ sel_rows,
+        half          * __restrict__ sel_mask,
+        int64_t total) {
+    ggml_cuda_pdl_lc();
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    ggml_cuda_pdl_sync();
+    if (idx < total) {
+        sel_mask[idx] = __float2half(sel_rows[idx] >= 0 ? 0.0f : -INFINITY);
+    }
+}
+
+static bool ggml_cuda_internal_top_k_rows_to_mask_supported(const ggml_tensor * op) {
+    return op->src[0] != nullptr && op->src[0]->type == GGML_TYPE_I32 && op->type == GGML_TYPE_F16 &&
+        ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op) &&
+        ggml_are_same_shape(op->src[0], op);
+}
+
+static void ggml_cuda_internal_top_k_rows_to_mask(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const int64_t total = ggml_nelements(dst);
+    const int bs = 256;
+    const ggml_cuda_kernel_launch_params lp(dim3((total + bs - 1) / bs, 1, 1), dim3(bs, 1, 1), 0, ctx.stream());
+    ggml_cuda_kernel_launch(top_k_rows_to_mask_f16_kernel, lp,
+            (const int32_t *) dst->src[0]->data, (half *) dst->data, total);
+}
+
+static bool ggml_cuda_internal_top_k_live_supported(const ggml_tensor * op) {
+    const ggml_tensor * score = op->src[0];
+    return score != nullptr && score->type == GGML_TYPE_F32 && op->type == GGML_TYPE_I32 &&
+        ggml_is_contiguous(score) && ggml_is_contiguous(op) &&
+        op->ne[0] > 0 && op->ne[0] <= score->ne[0] && score->ne[0] <= INT32_MAX &&
+        ggml_nrows(op) == ggml_nrows(score);
+}
+
 static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
-    { "ggml_internal_saxpy",        ggml_cuda_internal_saxpy_supported,        ggml_cuda_internal_saxpy        },
-    { "ggml_internal_top_k_rows",   ggml_cuda_internal_top_k_rows_supported,   ggml_cuda_op_top_k_rows         },
+    { "ggml_internal_saxpy",             ggml_cuda_internal_saxpy_supported,             ggml_cuda_internal_saxpy             },
+    { "ggml_internal_top_k_rows",        ggml_cuda_internal_top_k_rows_supported,        ggml_cuda_op_top_k_rows              },
+    { "ggml_internal_top_k_rows_to_mask", ggml_cuda_internal_top_k_rows_to_mask_supported, ggml_cuda_internal_top_k_rows_to_mask },
+    { "ggml_internal_top_k_live",        ggml_cuda_internal_top_k_live_supported,        ggml_cuda_op_top_k_live              },
+    { "ggml_internal_top_k_filter_live", ggml_cuda_internal_top_k_filter_live_supported, ggml_cuda_internal_top_k_filter_live },
+    { "ggml_internal_concat_dim1_n",     ggml_cuda_internal_concat_dim1_n_supported,     ggml_cuda_internal_concat_dim1_n     },
+    { "ggml_internal_moe_split_ids",     ggml_cuda_internal_moe_split_ids_supported,     ggml_cuda_internal_moe_split_ids     },
 #ifdef GGML_CUDA_INTERNAL_CACHE_OPS
     { "ggml_internal_cache_assign", ggml_cuda_internal_cache_assign_supported, ggml_cuda_internal_cache_assign },
     { "ggml_internal_cache_book",   ggml_cuda_internal_cache_book_supported,   ggml_cuda_internal_cache_book   },

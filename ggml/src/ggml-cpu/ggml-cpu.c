@@ -1249,6 +1249,46 @@ static void ggml_compute_forward_mul_mat_one_chunk(
     // 16 * 2, accounting for mmla kernels
     float tmp[32];
 
+    if (type == GGML_TYPE_MXFP4 && num_rows_per_vec_dot == 1 && ggml_cpu_mxfp4_avx512_enabled()) {
+        float tmp4[4][16];
+        for (int64_t iir1 = ir1_start; iir1 < ir1_end; ) {
+            const int64_t i13 = iir1 / (ne12 * ne1);
+            const int64_t i12 = (iir1 - i13 * ne12 * ne1) / ne1;
+            const int64_t i11 = iir1 - i13 * ne12 * ne1 - i12 * ne1;
+            const int64_t i03 = i13 / r3;
+            const int64_t i02 = i12 / r2;
+            const int64_t rem_slice = ne1 - i11;
+            const int m = (int) MIN(4, MIN(ir1_end - iir1, rem_slice));
+
+            const char * src0_row = (const char *) src0->data + (i02 * nb02 + i03 * nb03);
+            const void * y_ptrs[4];
+            char * dst_cols[4];
+            for (int t = 0; t < m; ++t) {
+                const int64_t j11 = i11 + t;
+                y_ptrs[t] = (const char *) wdata +
+                    (src1_cont || src1->type != vec_dot_type
+                        ? (j11 + i12 * ne11 + i13 * ne12 * ne11) * row_size
+                        : (j11 * nb11 + i12 * nb12 + i13 * nb13));
+                dst_cols[t] = (char *) dst->data + (j11 * nb1 + i12 * nb2 + i13 * nb3);
+            }
+            for (int64_t iir0 = ir0_start; iir0 < ir0_end; iir0 += blck_0) {
+                const int64_t ir0_lim = MIN(iir0 + blck_0, ir0_end);
+                for (int64_t ir0 = iir0; ir0 < ir0_lim; ) {
+                    const int64_t rem = ir0_lim - ir0;
+                    const int nr = (rem >= 8) ? 8 : (rem >= 4 ? 4 : (int) rem);
+                    ggml_vec_dot_mxfp4_q8_0_4xm(ne00, nr, m, &tmp4[0][ir0 - iir0], 16, src0_row + ir0 * nb01, nb01, y_ptrs);
+                    ir0 += nr;
+                }
+                const int64_t n_rows = ir0_lim - iir0;
+                for (int t = 0; t < m; ++t) {
+                    from_float_dst(tmp4[t], dst_cols[t] + iir0 * nb0, n_rows);
+                }
+            }
+            iir1 += m;
+        }
+        return;
+    }
+
     const int64_t nr0_split = (ir0_end - ir0_start) / num_rows_per_vec_dot; // rows per stream
     const int64_t ir0_end_split = ir0_start + nr0_split;
     const int64_t blck_0_split = blck_0 / num_rows_per_vec_dot;
@@ -1630,6 +1670,40 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
     const int64_t blck_0 = 16;
     const int64_t blck_1 = 16;
 
+    if (type == GGML_TYPE_MXFP4 && ggml_cpu_mxfp4_avx512_enabled()) {
+        float tmp4[4][16];
+        for (int64_t iir1 = ir1_start; iir1 < ir1_end; iir1 += 4) {
+            const int m = (int) MIN(4, ir1_end - iir1);
+            const void * y_ptrs[4];
+            char * dst_cols[4];
+            for (int t = 0; t < m; ++t) {
+                struct mmid_row_mapping row_mapping = MMID_MATRIX_ROW(cur_a, iir1 + t);
+                const int     id  = row_mapping.i1;
+                const int64_t i11 = id % ne11;
+                const int64_t i12 = row_mapping.i2;
+                y_ptrs[t] = (const char *) wdata +
+                    (src1_cont || src1->type != vec_dot_type
+                    ? (i11      + i12*ne11)*row_size
+                    : (i11*nb11 + i12*nb12));
+                dst_cols[t] = (char *) dst->data + (id*nb1 + i12*nb2);
+            }
+            for (int64_t iir0 = ir0_start; iir0 < ir0_end; iir0 += blck_0) {
+                const int64_t ir0_lim = MIN(iir0 + blck_0, ir0_end);
+                for (int64_t ir0 = iir0; ir0 < ir0_lim; ) {
+                    const int64_t rem = ir0_lim - ir0;
+                    const int nr = (rem >= 8) ? 8 : (rem >= 4 ? 4 : (int) rem);
+                    ggml_vec_dot_mxfp4_q8_0_4xm(ne00, nr, m, &tmp4[0][ir0 - iir0], 16, src0_cur + ir0*nb01, nb01, y_ptrs);
+                    ir0 += nr;
+                }
+                const int64_t n_rows = ir0_lim - iir0;
+                for (int t = 0; t < m; ++t) {
+                    from_float_dst(tmp4[t], dst_cols[t] + iir0*nb0, n_rows);
+                }
+            }
+        }
+        return;
+    }
+
     float tmp[16];
 
     for (int64_t iir1 = ir1_start; iir1 < ir1_end; iir1 += blck_1) {
@@ -1811,18 +1885,57 @@ static void ggml_compute_forward_mul_mat_id(
             }
         }
 #else
-        for (int64_t i13 = 0; i13 < ne13; ++i13) {
-            for (int64_t i12 = 0; i12 < ne12; ++i12) {
-                for (int64_t i11 = 0; i11 < ne11; ++i11) {
-                    size_t bs = ggml_blck_size(vec_dot_type);
-                    int64_t ne10_block_start = (ith * ne10/bs) / nth;
-                    int64_t ne10_block_end   = ((ith + 1) * ne10/bs) / nth;
-                    const void * src1_row  = (const char *) src1->data + i13*nb13 + i12*nb12 + i11*nb11 + ne10_block_start*bs*nb10;
-                    void       * wdata_row =                    wdata  + i13*nbw3 + i12*nbw2 + i11*nbw1 + ne10_block_start*nbw0;
-                    if (src1->type == GGML_TYPE_BF16) {
-                        ggml_cpu_bf16_to_vec_dot_type((const ggml_bf16_t *) src1_row, wdata_row, (ne10_block_end - ne10_block_start) * bs, vec_dot_type);
-                    } else {
-                        from_float((const float *) src1_row, wdata_row, (ne10_block_end - ne10_block_start) * bs);
+        const int64_t n_act_rows = ne13 * ne12 * ne11;
+        if (n_act_rows >= nth) {
+            // Parallelize across whole activation rows to eliminate 16-way cache-line false sharing.
+            for (int64_t r = ith; r < n_act_rows; r += nth) {
+                const int64_t i11 = r % ne11;
+                const int64_t t12 = r / ne11;
+                const int64_t i12 = t12 % ne12;
+                const int64_t i13 = t12 / ne12;
+                if (ne11 == n_ids) {
+                    const int32_t eid = *(const int32_t *) ((const char *) ids->data + i12*ids->nb[1] + i11*ids->nb[0]);
+                    if (eid < 0) {
+                        continue;
+                    }
+                }
+                const void * src1_row  = (const char *) src1->data + i13*nb13 + i12*nb12 + i11*nb11;
+                void       * wdata_row =                    wdata  + i13*nbw3 + i12*nbw2 + i11*nbw1;
+                if (src1->type == GGML_TYPE_BF16) {
+                    ggml_cpu_bf16_to_vec_dot_type((const ggml_bf16_t *) src1_row, wdata_row, ne10, vec_dot_type);
+                } else {
+                    from_float((const float *) src1_row, wdata_row, ne10);
+                }
+            }
+        } else {
+            // Few activation rows (e.g. decode): align per-thread block ranges to >=2 blocks (>=64B) to avoid false sharing.
+            const size_t  bs      = ggml_blck_size(vec_dot_type);
+            const int64_t n_blcks = ne10 / (int64_t) bs;
+            const int64_t grain   = (nbw0 >= 64) ? 1 : ((64 + (int64_t) nbw0 - 1) / (int64_t) nbw0);
+            const int64_t n_units = (n_blcks + grain - 1) / grain;
+            for (int64_t i13 = 0; i13 < ne13; ++i13) {
+                for (int64_t i12 = 0; i12 < ne12; ++i12) {
+                    for (int64_t i11 = 0; i11 < ne11; ++i11) {
+                        if (ne11 == n_ids) {
+                            const int32_t eid = *(const int32_t *) ((const char *) ids->data + i12*ids->nb[1] + i11*ids->nb[0]);
+                            if (eid < 0) {
+                                continue;
+                            }
+                        }
+                        const int64_t u_start = (ith * n_units) / nth;
+                        const int64_t u_end   = ((ith + 1) * n_units) / nth;
+                        const int64_t ne10_block_start = MIN(u_start * grain, n_blcks);
+                        const int64_t ne10_block_end   = MIN(u_end   * grain, n_blcks);
+                        if (ne10_block_end <= ne10_block_start) {
+                            continue;
+                        }
+                        const void * src1_row  = (const char *) src1->data + i13*nb13 + i12*nb12 + i11*nb11 + ne10_block_start*bs*nb10;
+                        void       * wdata_row =                    wdata  + i13*nbw3 + i12*nbw2 + i11*nbw1 + ne10_block_start*nbw0;
+                        if (src1->type == GGML_TYPE_BF16) {
+                            ggml_cpu_bf16_to_vec_dot_type((const ggml_bf16_t *) src1_row, wdata_row, (ne10_block_end - ne10_block_start) * bs, vec_dot_type);
+                        } else {
+                            from_float((const float *) src1_row, wdata_row, (ne10_block_end - ne10_block_start) * bs);
+                        }
                     }
                 }
             }
@@ -1842,12 +1955,24 @@ static void ggml_compute_forward_mul_mat_id(
                 GGML_ASSERT(i02 == -1 || (i02 >= 0 && i02 < n_as));
 
                 if (i02 == -1) {
-                    memset((char *) dst->data + id*nb1 + iid1*nb2, 0, ne0*nb0);
                     continue;
                 }
 
                 MMID_MATRIX_ROW(i02, matrix_row_counts[i02]) = (struct mmid_row_mapping) {id, iid1};
                 matrix_row_counts[i02] += 1;
+            }
+        }
+    }
+
+    // zero skipped (-1, GPU-handled) output rows in parallel across all threads
+    {
+        const int64_t total_ids = ids->ne[1] * n_ids;
+        for (int64_t idx = ith; idx < total_ids; idx += nth) {
+            const int64_t iid1 = idx / n_ids;
+            const int     id   = (int) (idx % n_ids);
+            const int32_t i02  = *(const int32_t *) ((const char *) ids->data + iid1*ids->nb[1] + id*ids->nb[0]);
+            if (i02 == -1) {
+                memset((char *) dst->data + id*nb1 + iid1*nb2, 0, ne0*nb0);
             }
         }
     }
@@ -1890,7 +2015,30 @@ static void ggml_compute_forward_mul_mat_id(
         int64_t nchunk0 = (nr0 + chunk_size - 1) / chunk_size;
         int64_t nchunk1 = (nr1 + chunk_size - 1) / chunk_size;
 
-        if (nchunk0 * nchunk1 < nth * 4 || disable_chunking) {
+        // Opt-in small-batch dynamic atomic work-stealing (PR #34600): off by default because
+        // 16-row cross-CCD atomic contention on dual-CCD Ryzen 9950X3D regresses small-batch MXFP4.
+        static atomic_int mmid_dyn_cached = -1;
+        int mmid_dyn = atomic_load_explicit(&mmid_dyn_cached, memory_order_relaxed);
+        if (mmid_dyn < 0) {
+            const char * env = getenv("GGML_CPU_MMID_DYNAMIC_SMALL");
+            mmid_dyn = (env != NULL && atoi(env) != 0) ? 1 : 0;
+            atomic_store_explicit(&mmid_dyn_cached, mmid_dyn, memory_order_relaxed);
+        }
+        const bool dynamic = mmid_dyn && !disable_chunking && nchunk0 * nchunk1 < nth * 4;
+
+        // Keep MXFP4's 1x1 tail rows at the original split points when subdividing work.
+        // The 1x1 kernel uses a different accumulation order from the 4- and 8-row kernels.
+        const bool preserve_tails = dynamic && type == GGML_TYPE_MXFP4 && ggml_cpu_mxfp4_avx512_enabled();
+        const int64_t split_rows = preserve_tails && nr0 > nr1 ? (nr0 + nth - 1) / nth : nr0;
+        const int64_t group_rows = split_rows % 4 != 0 ? split_rows : nr0;
+        const int64_t chunks_per_group = (group_rows + 15) / 16;
+
+        if (dynamic) {
+            nchunk0 = preserve_tails
+                ? (nr0 / group_rows) * chunks_per_group + (nr0 % group_rows + 15) / 16
+                : (nr0 + 15) / 16;
+            nchunk1 = (nr1 + 15) / 16;
+        } else if (nchunk0 * nchunk1 < nth * 4 || disable_chunking) {
             nchunk0 = nr0 > nr1 ? nth : 1;
             nchunk1 = nr0 > nr1 ? 1 : nth;
         }
@@ -1898,16 +2046,24 @@ static void ggml_compute_forward_mul_mat_id(
         const int64_t dr0 = (nr0 + nchunk0 - 1) / nchunk0;
         const int64_t dr1 = (nr1 + nchunk1 - 1) / nchunk1;
 
-        int current_chunk = ith;
-
         atomic_int * current_chunk_ctr = (atomic_int *)(atomic_current_chunk + cur_a);
+
+        // the counter starts at nth
+        const int chunk_base = dynamic ? nth : 0;
+
+        int current_chunk = dynamic ? atomic_fetch_add_explicit(current_chunk_ctr, 1, memory_order_relaxed) - chunk_base : ith;
 
         while (current_chunk < nchunk0 * nchunk1) {
             const int64_t ith0 = current_chunk % nchunk0;
             const int64_t ith1 = current_chunk / nchunk0;
 
-            const int64_t ir0_start = dr0 * ith0;
-            const int64_t ir0_end = MIN(ir0_start + dr0, nr0);
+            int64_t ir0_start = dr0 * ith0;
+            int64_t ir0_end = MIN(ir0_start + dr0, nr0);
+            if (preserve_tails) {
+                const int64_t group_start = (ith0 / chunks_per_group) * group_rows;
+                ir0_start = group_start + (ith0 % chunks_per_group) * 16;
+                ir0_end = MIN(ir0_start + 16, MIN(group_start + group_rows, nr0));
+            }
 
             const int64_t ir1_start = dr1 * ith1;
             const int64_t ir1_end = MIN(ir1_start + dr1, nr1);
@@ -1918,11 +2074,11 @@ static void ggml_compute_forward_mul_mat_id(
                 src0_cur, matrix_rows, row_size, src1_cont, wdata
             );
 
-            if (nth >= nchunk0 * nchunk1) {
+            if (!dynamic && nth >= nchunk0 * nchunk1) {
                 break;
             }
 
-            current_chunk = atomic_fetch_add_explicit(current_chunk_ctr, 1, memory_order_relaxed);
+            current_chunk = atomic_fetch_add_explicit(current_chunk_ctr, 1, memory_order_relaxed) - chunk_base;
         }
     }
 
@@ -3225,7 +3381,7 @@ struct ggml_cplan ggml_graph_plan(
                     } break;
                 case GGML_OP_GATED_DELTA_NET:
                     {
-                        const int64_t S_v  = node->src[2]->ne[0];
+                        const int64_t S_v  = node->src[5]->ne[0];
                         const int64_t K    = ggml_get_op_params_i32(node, 0);
                         const bool    keep = node->src[6] && ggml_get_op_params_i32(node, 2) != 0;
                         const int64_t per_thread = S_v + (K > 1 || keep ? S_v * S_v : 0) + (node->src[0]->type != GGML_TYPE_F32 ? 3 * S_v : 0);
@@ -3861,6 +4017,21 @@ int ggml_cpu_has_avx2(void) {
     return 1;
 #else
     return 0;
+#endif
+}
+
+bool ggml_cpu_mxfp4_avx512_enabled(void) {
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
+    static atomic_int cached = -1;
+    int enabled = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (enabled < 0) {
+        const char * env = getenv("GGML_CPU_MXFP4_AVX512_OPT");
+        enabled = env == NULL || atoi(env) != 0;
+        atomic_store_explicit(&cached, enabled, memory_order_relaxed);
+    }
+    return enabled != 0;
+#else
+    return false;
 #endif
 }
 

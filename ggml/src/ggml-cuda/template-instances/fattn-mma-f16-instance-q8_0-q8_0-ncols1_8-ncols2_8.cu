@@ -1,0 +1,6 @@
+// Direct Q8_0 WMMA FlashAttention (RDNA 4 DKQ=DV=256/128, ncols1=8, ncols2=8)
+
+#include "../fattn-mma-f16.cuh"
+
+DECL_FATTN_MMA_F16_CASE(256, 256, 8, 8, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
+DECL_FATTN_MMA_F16_CASE(128, 128, 8, 8, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);

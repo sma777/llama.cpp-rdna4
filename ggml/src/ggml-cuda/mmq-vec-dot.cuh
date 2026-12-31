@@ -167,9 +167,15 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1(
         const int k0 = k00 + k01;
 
         tile_A A[ntx];
+        float dA[ntx][tile_C::ne];
 #pragma unroll
         for (int n = 0; n < ntx; ++n) {
             load_ldmatrix(A[n], x_qs + (i0 + n*tile_A::I)*sram_stride + k0, sram_stride);
+#pragma unroll
+            for (int l = 0; l < tile_C::ne; ++l) {
+                const int i = i0 + n*tile_A::I + tile_C::get_i(l);
+                dA[n][l] = x_df[i*sram_stride + k0/QI8_0];
+            }
         }
 
 #pragma unroll
@@ -192,9 +198,7 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1(
 
 #pragma unroll
                 for (int l = 0; l < tile_C::ne; ++l) {
-                    const int i = i0 + n*tile_A::I + tile_C::get_i(l);
-                    const float dA = x_df[i*sram_stride + k0/QI8_0];
-                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += C.x[l]*dA*dB;
+                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += C.x[l]*dA[n][l]*dB;
                 }
             }
         }

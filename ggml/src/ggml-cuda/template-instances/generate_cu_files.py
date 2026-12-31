@@ -124,6 +124,21 @@ for type_k in TYPES_KV_MMA:
                             ncols1=ncols1, ncols2=ncols2, head_size_kq=head_size_kq, head_size_v=head_size_v,
                             type_k=type_k, type_v=type_v))
 
+# Direct Q8_0 WMMA FlashAttention (RDNA 4, strict FP32 KQ & VKQ accumulation):
+# DKQ=DV=256 (GQA%8==0) and DKQ=DV=128 (Muse Glimmer 1.5 GQA=16, general GQA 1/2/4/8/16).
+for ncols in [16, 32, 64]:
+    for ncols2 in [1, 2, 4, 8]:
+        ncols1 = ncols // ncols2
+        head_sizes = [256, 128] if ncols2 == 8 else [128]
+        with open(f"fattn-mma-f16-instance-q8_0-q8_0-ncols1_{ncols1}-ncols2_{ncols2}.cu", "w") as f:
+            f.write("// Direct Q8_0 WMMA FlashAttention (RDNA 4 DKQ=DV=%s, ncols1=%d, ncols2=%d)\n\n" %
+                    ("/".join(str(h) for h in head_sizes), ncols1, ncols2))
+            f.write('#include "../fattn-mma-f16.cuh"\n\n')
+            for head_size in head_sizes:
+                f.write(SOURCE_FATTN_MMA_CASE.format(
+                    ncols1=ncols1, ncols2=ncols2, head_size_kq=head_size, head_size_v=head_size,
+                    type_k="GGML_TYPE_Q8_0", type_v="GGML_TYPE_Q8_0"))
+
 for type in TYPES_MMQ:
     with open(f"mmq-instance-{get_short_name(type)}.cu", "w") as f:
         f.write(SOURCE_MMQ.format(type=type))

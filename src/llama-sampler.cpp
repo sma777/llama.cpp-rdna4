@@ -518,6 +518,7 @@ static struct llama_sampler_i llama_sampler_empty_i = {
     /* .copy_state        = */ nullptr,
 };
 
+// the name must start with '?': common_sampler_init uses this to find the samplers that do nothing
 struct llama_sampler * llama_sampler_init_empty(const char * name) {
     return llama_sampler_init(
         /* .iface = */ &llama_sampler_empty_i,
@@ -1764,25 +1765,48 @@ static void llama_sampler_min_p_apply(struct llama_sampler * smpl, llama_token_d
 
     // if the cur_p aren't sorted, try the unsorted implementation first
     if (!cur_p->sorted) {
-        std::vector<llama_token_data> filtered_tokens;
+        const size_t n = cur_p->size;
+        llama_token_data * data = cur_p->data;
 
-        float max_logit = -FLT_MAX;
-        for (size_t i = 0; i < cur_p->size; ++i) {
-            max_logit = std::max(max_logit, cur_p->data[i].logit);
+        float max0 = -FLT_MAX, max1 = -FLT_MAX, max2 = -FLT_MAX, max3 = -FLT_MAX;
+        size_t i = 0;
+        for (; i + 3 < n; i += 4) {
+            max0 = std::max(max0, data[i + 0].logit);
+            max1 = std::max(max1, data[i + 1].logit);
+            max2 = std::max(max2, data[i + 2].logit);
+            max3 = std::max(max3, data[i + 3].logit);
+        }
+        float max_logit = std::max(std::max(max0, max1), std::max(max2, max3));
+        for (; i < n; ++i) {
+            max_logit = std::max(max_logit, data[i].logit);
         }
         const float min_logit = max_logit + logf(ctx->p); // min logit for p_i >= p * p_max
 
-        for (size_t i = 0; i < cur_p->size; ++i) {
-            if (cur_p->data[i].logit >= min_logit) {
-                filtered_tokens.push_back(cur_p->data[i]);
+        if (ctx->min_keep <= 1 && ctx->p <= 1.0f && std::isfinite(max_logit)) {
+            // In-place compaction: zero heap allocation or secondary copy (at least max_logit passes).
+            size_t n_keep = 0;
+            for (size_t j = 0; j < n; ++j) {
+                if (data[j].logit >= min_logit) {
+                    data[n_keep++] = data[j];
+                }
             }
-        }
-
-        // if we have enough values the operation was a success
-        if (!filtered_tokens.empty() && filtered_tokens.size() >= ctx->min_keep) {
-            std::copy(filtered_tokens.begin(), filtered_tokens.end(), cur_p->data);
-            cur_p->size = filtered_tokens.size();
-            min_p_applied = true;
+            if (n_keep >= std::max<size_t>(1, ctx->min_keep)) {
+                cur_p->size = n_keep;
+                min_p_applied = true;
+            }
+        } else {
+            std::vector<llama_token_data> filtered_tokens;
+            filtered_tokens.reserve(std::min<size_t>(n, 1024));
+            for (size_t j = 0; j < n; ++j) {
+                if (data[j].logit >= min_logit) {
+                    filtered_tokens.push_back(data[j]);
+                }
+            }
+            if (!filtered_tokens.empty() && filtered_tokens.size() >= ctx->min_keep) {
+                std::copy(filtered_tokens.begin(), filtered_tokens.end(), data);
+                cur_p->size = filtered_tokens.size();
+                min_p_applied = true;
+            }
         }
     }
 

@@ -12,20 +12,21 @@ std::pair<ggml_tensor *, ggml_tensor *> llm_build_delta_net_base::build_delta_ne
         ggml_tensor * g,
         ggml_tensor * b,
         ggml_tensor * s) {
-    const int64_t S_k      = q->ne[0];
-    const int64_t H_k      = q->ne[1];
-    const int64_t n_tokens = q->ne[2];
-    const int64_t n_seqs   = q->ne[3];
+    const int64_t S_k      = k->ne[0];
+    const int64_t H_k      = k->ne[1];
+    const int64_t n_tokens = b->ne[2];
+    const int64_t n_seqs   = s->ne[3];
 
-    const int64_t S_v = v->ne[0];
-    const int64_t H_v = v->ne[1];
+    const int64_t S_v = s->ne[0];
+    const int64_t H_v = s->ne[2];
 
     GGML_ASSERT(S_k == S_v);
     GGML_ASSERT(H_v % H_k == 0);
 
-    GGML_ASSERT(q->ne[0] == S_k && q->ne[1] == H_k && q->ne[2] == n_tokens && q->ne[3] == n_seqs);
+    GGML_ASSERT(q->ne[0] == S_k && q->ne[1] == H_k && (q->ne[2] == n_tokens || (n_tokens % 3 == 0 && q->ne[2] * 3 == n_tokens)) && q->ne[3] == n_seqs);
     GGML_ASSERT(k->ne[0] == S_k && k->ne[1] == H_k && k->ne[2] == n_tokens && k->ne[3] == n_seqs);
-    GGML_ASSERT(v->ne[0] == S_v && v->ne[1] == H_v && v->ne[2] == n_tokens && v->ne[3] == n_seqs);
+    GGML_ASSERT((v->ne[0] == S_v || (v->ne[0] > 0 && v->ne[0] < S_v && v->ne[0] % 32 == 0)) && v->ne[1] == H_v);
+    GGML_ASSERT((v->ne[2] == n_tokens && v->ne[3] == n_seqs) || (n_seqs == 1 && n_tokens % 3 == 0 && v->ne[2] == 3 && v->ne[3] * 3 == n_tokens));
 
     GGML_ASSERT(g->ne[0] == 1   || g->ne[0] == S_v);
     GGML_ASSERT(                   g->ne[1] == H_v && g->ne[2] == n_tokens && g->ne[3] == n_seqs);
@@ -216,14 +217,14 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
 
     const int64_t S_k = k->ne[0];
     const int64_t H_k = k->ne[1];
-    const int64_t S_v = v->ne[0];
-    const int64_t H_v = v->ne[1];
+    const int64_t S_v = s->ne[0];
+    const int64_t H_v = s->ne[2];
     const int64_t g0  = g->ne[0];
 
     const size_t row_size = ggml_row_size(ssm_states_all->type, hparams.n_embd_s());
 
     const int64_t n_steps  = hparams.ssm_householder_count > 0 ? hparams.ssm_householder_count : 1;
-    const int64_t n_tokens = v->ne[2];
+    const int64_t n_tokens = b->ne[2];
     const int64_t n_pend   = (cparams.n_rs_seq + 1)*n_steps;
 
     GGML_ASSERT(n_tokens == n_seq_tokens*n_steps);
@@ -264,7 +265,14 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
         };
 
         store(k, ck,  0);
-        store(v, cv,  0);
+        if (n_seqs == 1 && n_steps == 3 && v->ne[2] == 3 && v->ne[3] * 3 == n_tokens) {
+            const int64_t n_st_tok = n_st / 3;
+            ggml_tensor * v_st = ggml_view_4d(ctx0, v, v->ne[0], H_v, 3, n_st_tok, v->nb[1], v->nb[2], v->nb[3], 0);
+            ggml_tensor * dst  = ggml_view_4d(ctx0, cv, v->ne[0], H_v, 3, n_st_tok, cv->nb[1], cv->nb[2], 3*cv->nb[2], kv_head*cv->nb[3]);
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0, v_st, dst));
+        } else {
+            store(v, cv,  0);
+        }
         store(g, cgb, 0);
         store(b, cgb, n_pend);
     };

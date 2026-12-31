@@ -52,14 +52,19 @@ struct ggml_cuda_graph {
     std::vector<cudaGraphNode_t> nodes;
     bool disable_due_to_gpu_arch = false;
     bool warmup_complete = false;
+    // Chunk boundary right before the first MUL_MAT_ID reading a MoE weight/bank: on replay,
+    // wait on sdma_done_ev outside graph capture right before launching instances[sdma_wait_chunk_idx].
+    int sdma_wait_chunk_idx = -1;
+    int sdma_wait_node_idx  = 0;
     uint64_t uid = 0;
     int64_t last_used_time = 0;
     struct node_properties {
         ggml_tensor node;
-        void *   node_src_data_ptrs[GGML_MAX_SRC];
-        int64_t  node_src_ne[GGML_MAX_SRC][GGML_MAX_DIMS];
-        size_t   node_src_nb[GGML_MAX_SRC][GGML_MAX_DIMS];
-        void *   extra_data;
+        void *    node_src_data_ptrs[GGML_MAX_SRC];
+        int64_t   node_src_ne[GGML_MAX_SRC][GGML_MAX_DIMS];
+        size_t    node_src_nb[GGML_MAX_SRC][GGML_MAX_DIMS];
+        ggml_type node_src_type[GGML_MAX_SRC];
+        void *    extra_data;
     };
     std::vector<node_properties> node_props;
 

@@ -951,8 +951,10 @@ static test_result test_borrow(ggml_backend_dev_t dev, std::string & err) {
     }
 
     // every ubatch copies the host experts (GGML_OP_OFFLOAD_MIN_BATCH=1), so no ubatch keeps the banks
+    const char * borrow_env = std::getenv("LLAMA_MOE_CACHE_BORROW");
+    const bool expect_borrow = borrow_env == nullptr || std::atoi(borrow_env) != 0;
     const uint32_t n_small = llama_test_get_moe_cache_borrow_info(ctx.get(), dev).n_tokens;
-    if (n_small == 0) {
+    if (expect_borrow && n_small == 0) {
         return TEST_NOT_SUPPORTED;
     }
 
@@ -1015,11 +1017,11 @@ static test_result test_borrow(ggml_backend_dev_t dev, std::string & err) {
         }
         for (uint32_t i = 0; i < n; i += cp.n_ubatch) {
             const bool small = std::min(cp.n_ubatch, n - i) <= n_small;
-            n_fill += small && !kept;
+            n_fill += expect_borrow && small && !kept;
             kept = small;
         }
         const auto info = llama_test_get_moe_cache_borrow_info(ctx.get(), dev);
-        if (info.n_layers == 0 || info.n_fill != n_fill) {
+        if ((info.n_layers != 0) != expect_borrow || info.n_fill != n_fill) {
             err = "at position " + std::to_string(pos) + ": borrowed " + std::to_string(info.n_layers) + " layers, expected " +
                 std::to_string(n_fill) + " fills, got " + std::to_string(info.n_fill);
             return TEST_FAIL;
@@ -1093,7 +1095,8 @@ static bool copies_host_experts(ggml_backend_dev_t dev) {
 }
 
 static test_case borrow_case() {
-    return { "borrow", [](ggml_backend_t, ggml_backend_dev_t dev, std::string & err) {
+    const char * env = std::getenv("LLAMA_MOE_CACHE_BORROW");
+    return { env && std::atoi(env) == 0 ? "borrow disabled" : "borrow", [](ggml_backend_t, ggml_backend_dev_t dev, std::string & err) {
         return test_borrow(dev, err);
     } };
 }

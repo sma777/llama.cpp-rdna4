@@ -216,6 +216,9 @@ struct common_speculative_impl {
     // (optional) serialize/restore per-seq internal state (e.g. eagle3's deferred boundary).
     virtual bool get_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & /*data*/) const { return false; }
     virtual void set_state(llama_seq_id /*seq_id*/, const std::vector<uint8_t> & /*data*/) {}
+
+    // (optional) positive sliding-window prompt tail length if earlier prompt tokens cannot affect drafts.
+    virtual int32_t get_swa_bound() const { return 0; }
 };
 
 struct common_speculative_impl_draft_simple : public common_speculative_impl {
@@ -1089,10 +1092,15 @@ protected:
         const int32_t n_swa_dft = llama_model_n_swa(model_dft);
 
         {
-            const bool is_swa_bounded = n_swa_dft > 1 && llama_model_meta_val_str(model_dft, "dflash.hyper_connection.count", nullptr, 0) >= 0;
-            if (is_swa_bounded) {
-                GGML_ASSERT(llama_model_n_layer(model_dft) == llama_model_n_layer_swa(model_dft));
+            const bool is_swa_all = n_swa_dft > 1 && llama_model_n_layer(model_dft) == llama_model_n_layer_swa(model_dft);
+            const bool is_hc_swa  = is_swa_all && llama_model_meta_val_str(model_dft, "dflash.hyper_connection.count", nullptr, 0) >= 0;
+            const char * env_tail = getenv("LLAMA_DFLASH_SWA_TAIL");
+            const bool tail_en    = env_tail == nullptr || env_tail[0] == '\0' || atoi(env_tail) != 0;
+            if (is_hc_swa) {
                 swa_bound = n_swa_dft - 1 + (int32_t) llama_n_rs_seq(ctx_tgt);
+            } else if (is_swa_all && tail_en) {
+                swa_bound = n_swa_dft - 1 + (int32_t) llama_n_rs_seq(ctx_tgt) + (int32_t) llama_n_ubatch(ctx_tgt) + 4;
+                LOG_INF("%s: DFlash SWA prompt tail enabled (n_swa=%d, swa_bound=%d)\n", __func__, n_swa_dft, swa_bound);
             }
         }
 
@@ -1192,6 +1200,10 @@ public:
         backend_chains.clear();
     }
 
+    int32_t get_swa_bound() const override {
+        return swa_bound;
+    }
+
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
@@ -1246,6 +1258,72 @@ public:
 
         const int32_t n_ubatch = (int32_t) llama_n_ubatch(ctx_dft);
 
+        // Fast batched multi-slot injection for DFlash/DFlash2 when target features live on-device:
+        // packs all active sequences into a single ctx_dft llama_process call (4 launches -> 1 launch at -np 4).
+        const bool can_batch_multi_seq = use_dev_features &&
+            (type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH || type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2);
+        if (can_batch_multi_seq) {
+            batch_inject.clear();
+            auto flush_inject = [&]() -> bool {
+                if (batch_inject.size() == 0) {
+                    return true;
+                }
+                const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
+                if (rc != 0) {
+                    LOG_ERR("%s: batched llama_process(ctx_dft) failed rc=%d (n_tokens=%d)\n",
+                            __func__, rc, (int) batch_inject.size());
+                    return false;
+                }
+                batch_inject.clear();
+                return true;
+            };
+
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                if (i_batch_beg[seq_id] < 0) {
+                    continue;
+                }
+                const int32_t n_rows = i_batch_end[seq_id] - i_batch_beg[seq_id] + 1;
+
+                const bool pos_pinned = batch_in.tokens[i_batch_beg[seq_id]].pos[0] == batch_in.tokens[i_batch_end[seq_id]].pos[0];
+                if (has_embeddings && n_rows > 1 && pos_pinned) {
+                    continue;
+                }
+
+                int32_t start_offset = 0;
+                if (swa_bound > 0) {
+                    const llama_pos pos_max = batch_in.tokens[i_batch_end[seq_id]].pos[0];
+                    start_offset = n_rows;
+                    while (start_offset > 0 &&
+                            (int64_t) pos_max - (int64_t) batch_in.tokens[i_batch_beg[seq_id] + start_offset - 1].pos[0] < swa_bound) {
+                        --start_offset;
+                    }
+                    if (start_offset < n_rows) {
+                        const llama_pos p_first = batch_in.tokens[i_batch_beg[seq_id] + start_offset].pos[0];
+                        const llama_pos p_last  = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
+                        if (p_last >= 0 && p_first != p_last + 1) {
+                            if (!flush_inject()) {
+                                return false;
+                            }
+                            llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
+                        }
+                    }
+                }
+
+                for (int32_t i = start_offset; i < n_rows; ++i) {
+                    if (batch_inject.size() >= n_ubatch) {
+                        if (!flush_inject()) {
+                            return false;
+                        }
+                    }
+                    const int32_t   row        = i_batch_beg[seq_id] + i;
+                    const llama_pos p          = batch_in.tokens[row].pos[0];
+                    const llama_pos pos_arr[4] = { p, p, p, 0 };
+                    batch_inject.add_embd_row(row, pos_arr, seq_id, false);
+                }
+            }
+            return flush_inject();
+        }
+
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             if (i_batch_beg[seq_id] < 0) {
                 continue;
@@ -1267,7 +1345,7 @@ public:
                         (int64_t) pos_max - (int64_t) batch_in.tokens[i_batch_beg[seq_id] + start_offset - 1].pos[0] < swa_bound) {
                     --start_offset;
                 }
-                if (start_offset > 0) {
+                if (start_offset < n_rows) {
                     const llama_pos p_first = batch_in.tokens[i_batch_beg[seq_id] + start_offset].pos[0];
                     const llama_pos p_last  = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
                     if (p_last >= 0 && p_first != p_last + 1) {
@@ -3602,6 +3680,42 @@ common_speculative_draft_params & common_speculative_get_draft_params(
     GGML_ASSERT(seq_id < (llama_seq_id) spec->dparams.size());
 
     return spec->dparams[seq_id];
+}
+
+bool common_speculative_need_prompt(const common_speculative * spec) {
+    if (spec == nullptr) {
+        return false;
+    }
+    for (const auto & impl : spec->impls) {
+        switch (impl->type) {
+            case COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE:
+            case COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3:
+            case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:
+            case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:
+            case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
+            case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:
+            case COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR:
+                break;
+            default:
+                return true;
+        }
+    }
+    return false;
+}
+
+int32_t common_speculative_get_swa_bound(const common_speculative * spec) {
+    if (spec == nullptr || spec->impls.empty()) {
+        return 0;
+    }
+    int32_t bound = 0;
+    for (const auto & impl : spec->impls) {
+        const int32_t b = impl->get_swa_bound();
+        if (b <= 0) {
+            return 0;
+        }
+        bound = std::max(bound, b);
+    }
+    return bound;
 }
 
 void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, const llama_tokens & prompt) {

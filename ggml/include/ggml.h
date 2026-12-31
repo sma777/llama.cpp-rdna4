@@ -2550,6 +2550,17 @@ extern "C" {
             struct ggml_tensor  * weights,
             struct ggml_tensor  * mask);
 
+    // Implicit causal/sequence-mask variant for single-stream unified KV caches:
+    //   cell_meta:  I32 [4, n_kv]    { cell_pos (-1 if empty), seq_mask_lo32, seq_mask_hi32, 0 }
+    //   query_meta: I32 [2, n_batch] { q_pos_max, q_seq_id }
+    GGML_API struct ggml_tensor * ggml_lightning_indexer_meta(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * weights,
+            struct ggml_tensor  * cell_meta,
+            struct ggml_tensor  * query_meta);
+
     // DeepSeek V4 hyper-connections (ref. https://arxiv.org/pdf/2512.24880)
     // In short these operations are replacements for the original residual connection (x = transformer(x) + x)
     // using a richer representation through streams.

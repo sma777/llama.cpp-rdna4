@@ -705,8 +705,58 @@ static void test_server_slot_sched_donor(testing & t) {
     }
 }
 
+static void test_server_slot_sched_save(testing & t) {
+    auto make_tokens = [](size_t n_same, size_t n, llama_token seed) {
+        llama_tokens res(n);
+        for (size_t i = 0; i < n; i++) {
+            res[i] = i < n_same ? (llama_token) i : (llama_token) (seed + i);
+        }
+        return server_tokens(res, false);
+    };
+
+    server_slot_sched sched;
+    sched.slot_prompt_similarity = 0.1f;
+    sched.n_save_min = 64;
+
+    server_prompt_cache cache(0, 0);
+
+    // system prompt [0, 600), last user message [600, 800), generated [800, 1000)
+    server_prompt prompt;
+    prompt.tokens        = make_tokens(1000, 1000, 0);
+    prompt.n_system      = 600;
+    prompt.last_user_pos = 600;
+    prompt.last_user_end = 800;
+
+    server_slot_info slot;
+    slot.id     = 0;
+    slot.prompt = &prompt;
+
+    auto is_saved = [&](size_t n_same, size_t n) {
+        server_task task(SERVER_TASK_TYPE_COMPLETION);
+        task.tokens = make_tokens(n_same, n, 5000);
+        return sched.select({ slot }, task, {}, &cache).update_cache;
+    };
+
+    t.assert_true("other conversation, same system prompt", is_saved(600, 900));
+    t.assert_true("other conversation, same start of the user message", is_saved(603, 900));
+    t.assert_true("less than half is kept", is_saved(400, 900));
+    t.assert_true("next turn", !is_saved(1000, 1200));
+    t.assert_true("next turn, the generated tokens are not sent back", !is_saved(800, 1200));
+
+    prompt.tokens = make_tokens(660, 660, 0);
+    t.assert_true("too few tokens are lost", !is_saved(600, 900));
+    prompt.tokens = make_tokens(700, 700, 0);
+    t.assert_true("the user message was partly processed", is_saved(600, 900));
+    t.assert_true("the same user message goes on", !is_saved(700, 900));
+
+    prompt.tokens = make_tokens(1000, 1000, 0);
+    prompt.last_user_end = -1;
+    t.assert_true("no message spans", !is_saved(600, 900));
+}
+
 static void test_server_slot_sched(testing & t) {
     t.test("donor", test_server_slot_sched_donor);
+    t.test("save", test_server_slot_sched_save);
 }
 
 //
@@ -835,6 +885,18 @@ static void test_server_prompt_reuse(testing & t) {
         }
         return res;
     };
+
+    t.test("SWA draft history after prompt fork", [&](testing & t) {
+        const auto prompt = make_prompt({});
+        auto prefix = prompt.get_reuse(100, true, 0, 0);
+        t.assert_true("window begins at the exact boundary", prefix.has_draft_window(true, 8, 93, 109));
+        t.assert_true("skipped prefix has no draft", !prefix.has_draft_window(true, 8, -1, -1));
+        t.assert_true("late draft start", !prefix.has_draft_window(true, 8, 94, 109));
+        t.assert_true("interrupted draft", !prefix.has_draft_window(true, 8, 0, 98));
+        t.assert_true("last token must be re-evaluated", !prefix.has_draft_window(false, 8, 93, 109));
+        t.assert_true("short prefix includes position zero", !prompt.get_reuse(3, true, 0, 0).has_draft_window(true, 8, 1, 2));
+        t.assert_true("first token needs no history", prompt.get_reuse(1, true, 0, 0).has_draft_window(false, 8, -1, -1));
+    });
 
     t.test("recurrent", [&](testing & t) {
         // a recurrent state holds one position: the live state is at 109, n_swa is 0

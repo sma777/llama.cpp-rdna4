@@ -271,7 +271,11 @@ static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_q8_0(
         const int iqs = k_KQ % QI8_0;
 
         int v;
+#if defined(GGML_USE_HIP) && (defined(RDNA3) || defined(RDNA4) || defined(CDNA))
+        memcpy(&v, K_q8_0[ib].qs + 4*iqs, sizeof(v));
+#else
         ggml_cuda_memcpy_1<sizeof(v), 2>(&v, K_q8_0[ib].qs + 4*iqs);
+#endif
 
         const float2 * Q_ds = (const float2 *) Q_ds_v;
         const float Q_d = Q_ds[k_KQ_0/nthreads].x;

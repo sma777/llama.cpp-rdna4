@@ -7,6 +7,11 @@
 #include <climits>
 #include <cstdint>
 
+void ggml_cuda_moe_ring_get_config(int & n_slots, int & chunk_exp);
+void ggml_cuda_moe_ring_init_resources(ggml_backend_cuda_context & ctx);
+int  ggml_cuda_moe_ring_copy_chunk(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, int e_start, int max_uncached, char * dst_slot, int slot, const char ** bank_ptr_out, const int32_t ** expert_loc_out);
+void ggml_cuda_moe_ring_pump(ggml_backend_cuda_context & ctx);
+
 static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream, const ggml_prec prec_src1) {
     switch (args.type_x) {
         case GGML_TYPE_Q1_0:
@@ -336,11 +341,17 @@ void ggml_cuda_mul_mat_q(
     const int64_t ne_get_rows = ne12 * n_expert_used;
     GGML_ASSERT(ne1 == n_expert_used);
 
+    const bool host_streamed = src0->buffer != nullptr && ggml_backend_buffer_is_host(src0->buffer);
+
     ggml_cuda_pool_alloc<int32_t> ids_src1(ctx.pool(), ne_get_rows);
     ggml_cuda_pool_alloc<int32_t> ids_dst(ctx.pool(), ne_get_rows + J_best-1); // Needs to be padded for unconditional memory access.
 
     const int ntj = ggml_cuda_mm_ids_n_tiles(ne02, ne_get_rows, J_best);
     ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> tile_spec(ctx.pool(), ntj);
+    ggml_cuda_pool_alloc<int32_t> expert_tile_range(ctx.pool());
+    if (host_streamed) {
+        expert_tile_range.alloc(ne02 + 1);
+    }
 
     // gate/up activations are broadcast across experts (ne11 == 1): quantize each token once and
     // scatter to its slots. ids_src1 then holds the inverse map (token slot -> compact row).
@@ -352,7 +363,8 @@ void ggml_cuda_mul_mat_q(
         const int sis1 = nb12 / nb11;
 
         ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), tile_spec.get(),
-            ne02, ne12, n_expert_used, ne11, J_best, si1, sis1, /*write_inverse =*/ dedup_bcast, dst_d, ne0, s1, s2, dst->type, stream);
+            ne02, ne12, n_expert_used, ne11, J_best, si1, sis1, /*write_inverse =*/ dedup_bcast, dst_d, ne0, s1, s2, dst->type, stream,
+            &ctx.pool(), host_streamed ? expert_tile_range.get() : nullptr);
         CUDA_CHECK(cudaGetLastError());
     }
 
@@ -398,13 +410,102 @@ void ggml_cuda_mul_mat_q(
     const int64_t s13 = ne12*s12;
 
     // Note that ne02 is used instead of ne12 because the number of y channels determines the z dimension of the CUDA grid.
-    const mmq_args args = {
+    mmq_args args = {
         src0_d, src0->type, (const int *) src1_q8_1.get(), ids_dst.get(), tile_spec.get(), dst_d, dst->type,
         src1_scale.ptr,
         ne00, ne01, ne_get_rows, s01, ne_get_rows, s1,
         ne02,    1, s02, s12, s2,
         ne03, ne13, s03, s13, s3,
         ntj, J_best, fusion_device};
+
+    if (host_streamed) {
+        GGML_ASSERT(gate == nullptr);
+        ggml_cuda_moe_ring_init_resources(ctx);
+
+        // If graph_compute already started the cross-node lookahead ring, consume its pre-filled slots;
+        // otherwise (e.g. standalone unit test) spin up a local pool-backed ring for this op.
+        const bool use_graph_ring = ctx.moe_ring.base_ptr != nullptr && !ctx.moe_ring.prefetched.empty() &&
+            ctx.moe_ring.prefetched.front().node == dst;
+
+        if (use_graph_ring) {
+            for (int e_start = 0; e_start < int(ne02); ) {
+                ggml_cuda_moe_ring_pump(ctx);
+                GGML_ASSERT(!ctx.moe_ring.prefetched.empty());
+                const auto ch = ctx.moe_ring.prefetched.front();
+                ctx.moe_ring.prefetched.pop_front();
+                GGML_ASSERT(ch.node == dst && ch.e_start == e_start && ch.e_end > e_start && ch.e_end <= int(ne02));
+
+                CUDA_CHECK(cudaStreamWaitEvent(stream, ctx.moe_ring.ready_evs[ch.slot], 0));
+                args.x                 = ctx.moe_ring.base_ptr + size_t(ch.slot) * ctx.moe_ring.slot_stride;
+                args.expert_tile_range = expert_tile_range.get();
+                args.expert_offset     = ch.e_start;
+                args.expert_end        = ch.e_end;
+                args.x_cache           = ch.bank_ptr;
+                args.expert_loc        = ch.expert_loc;
+                ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
+                CUDA_CHECK(cudaEventRecord(ctx.moe_ring.free_evs[ch.slot], stream));
+
+                e_start = ch.e_end;
+                // Immediately enqueue the next chunk (or next MUL_MAT_ID's chunk 0) into the freed slot.
+                ggml_cuda_moe_ring_pump(ctx);
+            }
+        } else {
+            int n_slots = 2;
+            int chunk_exp = 64;
+            ggml_cuda_moe_ring_get_config(n_slots, chunk_exp);
+            const size_t slot_stride = GGML_PAD(size_t(std::min<int64_t>(chunk_exp, ne02)) * src0->nb[2] + 512, 256);
+            ggml_cuda_pool_alloc<char> local_ring(ctx.pool(), size_t(n_slots) * slot_stride);
+
+            // WAR guard before sdma_stream writes into freshly pooled VRAM.
+            CUDA_CHECK(cudaEventRecord(ctx.moe_ring.free_evs[0], stream));
+            CUDA_CHECK(cudaStreamWaitEvent(ctx.sdma_stream, ctx.moe_ring.free_evs[0], 0));
+
+            int next_e = 0;
+            int tail_slot = 0;
+            bool local_used[ggml_backend_cuda_context::MOE_RING_MAX_SLOTS] = {};
+            std::deque<ggml_backend_cuda_context::moe_ring_chunk> local_q;
+
+            auto enqueue_one = [&]() {
+                if (next_e >= int(ne02) || (int) local_q.size() >= n_slots) {
+                    return;
+                }
+                const int e_start = next_e;
+                const int slot    = tail_slot;
+                tail_slot = (tail_slot + 1) % n_slots;
+                if (local_used[slot]) {
+                    CUDA_CHECK(cudaStreamWaitEvent(ctx.sdma_stream, ctx.moe_ring.free_evs[slot], 0));
+                }
+                const char *    bank_ptr   = nullptr;
+                const int32_t * expert_loc = nullptr;
+                const int e_end = ggml_cuda_moe_ring_copy_chunk(
+                    ctx, src0, e_start, chunk_exp, local_ring.get() + size_t(slot) * slot_stride, slot, &bank_ptr, &expert_loc);
+                CUDA_CHECK(cudaEventRecord(ctx.moe_ring.ready_evs[slot], ctx.sdma_stream));
+                local_used[slot] = true;
+                local_q.push_back({ dst, e_start, e_end, slot, bank_ptr, expert_loc });
+                next_e = e_end;
+            };
+
+            while ((int) local_q.size() < n_slots && next_e < int(ne02)) {
+                enqueue_one();
+            }
+            while (!local_q.empty()) {
+                const auto ch = local_q.front();
+                local_q.pop_front();
+
+                CUDA_CHECK(cudaStreamWaitEvent(stream, ctx.moe_ring.ready_evs[ch.slot], 0));
+                args.x                 = local_ring.get() + size_t(ch.slot) * slot_stride;
+                args.expert_tile_range = expert_tile_range.get();
+                args.expert_offset     = ch.e_start;
+                args.expert_end        = ch.e_end;
+                args.x_cache           = ch.bank_ptr;
+                args.expert_loc        = ch.expert_loc;
+                ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
+                CUDA_CHECK(cudaEventRecord(ctx.moe_ring.free_evs[ch.slot], stream));
+                enqueue_one();
+            }
+        }
+        return;
+    }
 
     ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
 }

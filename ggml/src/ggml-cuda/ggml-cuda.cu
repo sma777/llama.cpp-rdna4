@@ -1036,6 +1036,42 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     if (copy_event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(copy_event));
     }
+    for (int k = 0; k < SDMA_EV_RING; ++k) {
+        if (sdma_done_evs[k] != nullptr) {
+            CUDA_CHECK(cudaEventDestroy(sdma_done_evs[k]));
+        }
+        if (sdma_war_evs[k] != nullptr) {
+            CUDA_CHECK(cudaEventDestroy(sdma_war_evs[k]));
+        }
+    }
+    if (sdma_stream != nullptr) {
+        CUDA_CHECK(cudaStreamDestroy(sdma_stream));
+    }
+    if (moe_ring.evs_init) {
+        for (int k = 0; k < MOE_RING_MAX_SLOTS; ++k) {
+            if (moe_ring.ready_evs[k] != nullptr) {
+                CUDA_CHECK(cudaEventDestroy(moe_ring.ready_evs[k]));
+            }
+            if (moe_ring.free_evs[k] != nullptr) {
+                CUDA_CHECK(cudaEventDestroy(moe_ring.free_evs[k]));
+            }
+        }
+    }
+    if (moe_ring.loc_evs_init) {
+        for (int k = 0; k < MOE_RING_HOST_SLOTS; ++k) {
+            if (moe_ring.loc_host_evs[k] != nullptr) {
+                CUDA_CHECK(cudaEventDestroy(moe_ring.loc_host_evs[k]));
+            }
+        }
+    }
+    for (int k = 0; k < MOE_RING_MAX_SLOTS; ++k) {
+        if (moe_ring.loc_dev[k] != nullptr) {
+            CUDA_CHECK(cudaFree(moe_ring.loc_dev[k]));
+        }
+    }
+    if (moe_ring.loc_host_pool != nullptr) {
+        CUDA_CHECK(cudaFreeHost(moe_ring.loc_host_pool));
+    }
     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
         for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
             if (streams[i][j] != nullptr) {
@@ -2386,13 +2422,291 @@ static void ggml_backend_cuda_free(ggml_backend_t backend) {
     delete backend;
 }
 
+static bool ggml_cuda_moe_sdma_safe_enabled() {
+    static const bool enabled = []() {
+        const char * env = getenv("GGML_CUDA_MOE_SDMA_SAFE");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    return enabled;
+}
+
+static int ggml_cuda_sdma_range_overlap_idx(const ggml_backend_cuda_context * cuda_ctx, uintptr_t lo, uintptr_t hi) {
+    if (!cuda_ctx->sdma_in_flight || hi <= lo) {
+        return -1;
+    }
+    int best = -1;
+    for (int i = (int) cuda_ctx->sdma_pending.size() - 1; i >= 0; --i) {
+        const auto & r = cuda_ctx->sdma_pending[i];
+        if (lo < r.hi && r.lo < hi) {
+            best = i;
+            break;
+        }
+    }
+    return best;
+}
+
+static int ggml_cuda_sdma_tensor_overlap_idx(const ggml_backend_cuda_context * cuda_ctx, const ggml_tensor * t) {
+    if (t == nullptr || t->data == nullptr || !cuda_ctx->sdma_in_flight) {
+        return -1;
+    }
+    int best = -1;
+    const size_t nbytes = ggml_nbytes(t);
+    if (nbytes > 0) {
+        const uintptr_t lo = (uintptr_t) t->data;
+        best = std::max(best, ggml_cuda_sdma_range_overlap_idx(cuda_ctx, lo, lo + nbytes));
+    }
+    if (t->view_src != nullptr && t->view_src->data != nullptr) {
+        const size_t vbytes = ggml_nbytes(t->view_src);
+        if (vbytes > 0) {
+            const uintptr_t vlo = (uintptr_t) t->view_src->data;
+            best = std::max(best, ggml_cuda_sdma_range_overlap_idx(cuda_ctx, vlo, vlo + vbytes));
+        }
+    }
+    if (const ggml_tensor * scratch = ggml_cuda_convert_scratch(t)) {
+        if (scratch->data != nullptr && ggml_nbytes(scratch) > 0) {
+            const uintptr_t slo = (uintptr_t) scratch->data;
+            best = std::max(best, ggml_cuda_sdma_range_overlap_idx(cuda_ctx, slo, slo + ggml_nbytes(scratch)));
+        }
+    }
+    return best;
+}
+
+static int ggml_cuda_sdma_node_overlap_idx(const ggml_backend_cuda_context * cuda_ctx, const ggml_tensor * node) {
+    if (!cuda_ctx->sdma_in_flight || node == nullptr) {
+        return -1;
+    }
+    int best = ggml_cuda_sdma_tensor_overlap_idx(cuda_ctx, node);
+    for (int j = 0; j < GGML_MAX_SRC; ++j) {
+        best = std::max(best, ggml_cuda_sdma_tensor_overlap_idx(cuda_ctx, node->src[j]));
+    }
+    return best;
+}
+
+static bool ggml_cuda_sdma_node_overlaps(const ggml_backend_cuda_context * cuda_ctx, const ggml_tensor * node) {
+    return ggml_cuda_sdma_node_overlap_idx(cuda_ctx, node) >= 0;
+}
+
+// Wait on main stream for sdma_pending[0..idx] (and all entries in the same upload batch as idx).
+// Later upload batches (e.g. next split's prefetched host weights) remain in flight on sdma_stream.
+// Must ONLY be called outside graph capture.
+static void ggml_backend_cuda_sdma_wait_upto(ggml_backend_cuda_context * cuda_ctx, int idx) {
+    if (!cuda_ctx->sdma_in_flight || idx < 0) {
+        return;
+    }
+    const int n = (int) cuda_ctx->sdma_pending.size();
+    GGML_ASSERT(idx < n);
+    const int target_ev = cuda_ctx->sdma_pending[idx].ev_idx;
+    GGML_ASSERT(cuda_ctx->sdma_done_evs[target_ev] != nullptr);
+    if (cuda_ctx->sdma_cur_ev_dirty && target_ev == cuda_ctx->sdma_cur_ev) {
+        CUDA_CHECK(cudaEventRecord(cuda_ctx->sdma_done_evs[target_ev], cuda_ctx->sdma_stream));
+        cuda_ctx->sdma_cur_ev_dirty = false;
+    }
+    CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), cuda_ctx->sdma_done_evs[target_ev], 0));
+    int erase_end = idx;
+    while (erase_end + 1 < n && cuda_ctx->sdma_pending[erase_end + 1].ev_idx == target_ev) {
+        erase_end++;
+    }
+    cuda_ctx->sdma_pending.erase(cuda_ctx->sdma_pending.begin(), cuda_ctx->sdma_pending.begin() + erase_end + 1);
+    cuda_ctx->sdma_in_flight = !cuda_ctx->sdma_pending.empty();
+    if (!cuda_ctx->sdma_in_flight) {
+        cuda_ctx->sdma_cur_tensor_base = nullptr;
+    }
+}
+
+// Wait on main stream for all in-flight sdma_stream H2D copies. Must ONLY be called outside graph capture.
+static void ggml_backend_cuda_sdma_wait_all(ggml_backend_cuda_context * cuda_ctx) {
+    if (!cuda_ctx->sdma_in_flight) {
+        return;
+    }
+    ggml_backend_cuda_sdma_wait_upto(cuda_ctx, (int) cuda_ctx->sdma_pending.size() - 1);
+}
+
+static void ggml_backend_cuda_sdma_wait_range(ggml_backend_cuda_context * cuda_ctx, uintptr_t lo, uintptr_t hi) {
+    const int idx = ggml_cuda_sdma_range_overlap_idx(cuda_ctx, lo, hi);
+    if (idx >= 0) {
+        ggml_backend_cuda_sdma_wait_upto(cuda_ctx, idx);
+    }
+}
+
+static void ggml_backend_cuda_sdma_wait_tensor(ggml_backend_cuda_context * cuda_ctx, const ggml_tensor * t) {
+    const int idx = ggml_cuda_sdma_tensor_overlap_idx(cuda_ctx, t);
+    if (idx >= 0) {
+        ggml_backend_cuda_sdma_wait_upto(cuda_ctx, idx);
+    }
+}
+
+static void ggml_backend_cuda_sdma_wait_node(ggml_backend_cuda_context * cuda_ctx, const ggml_tensor * node) {
+    const int idx = ggml_cuda_sdma_node_overlap_idx(cuda_ctx, node);
+    if (idx >= 0) {
+        ggml_backend_cuda_sdma_wait_upto(cuda_ctx, idx);
+    }
+}
+
+// Wait on main stream ONLY for pending SDMA batches that overlap nodes in cgraph->nodes[start..end).
+static void ggml_backend_cuda_sdma_wait_graph(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int start, int end) {
+    if (!cuda_ctx->sdma_in_flight) {
+        return;
+    }
+    int best = -1;
+    const int n_end = std::min(end, cgraph->n_nodes);
+    for (int k = std::max(0, start); k < n_end; ++k) {
+        const ggml_tensor * kn = cgraph->nodes[k];
+        if (ggml_cuda_is_view_or_noop(kn) || (kn->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            continue;
+        }
+        best = std::max(best, ggml_cuda_sdma_node_overlap_idx(cuda_ctx, kn));
+    }
+    if (best >= 0) {
+        ggml_backend_cuda_sdma_wait_upto(cuda_ctx, best);
+    }
+}
+
+static bool ggml_cuda_sdma_d2d_enabled() {
+    static const bool enabled = []() {
+        const char * env = getenv("GGML_CUDA_SDMA_D2D");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    return enabled;
+}
+
+static void ggml_backend_cuda_sdma_note_main_range(ggml_backend_cuda_context * cuda_ctx, uintptr_t lo, uintptr_t hi) {
+    if (cuda_ctx->sdma_need_war || hi <= lo) {
+        return;
+    }
+    if (cuda_ctx->sdma_main_ranges.size() >= 64) {
+        cuda_ctx->sdma_need_war = true;
+        cuda_ctx->sdma_main_ranges.clear();
+        return;
+    }
+    cuda_ctx->sdma_main_ranges.push_back({ lo, hi });
+}
+
+static void ggml_backend_cuda_sdma_note_main_tensor(ggml_backend_cuda_context * cuda_ctx, const ggml_tensor * t) {
+    if (cuda_ctx->sdma_need_war || t == nullptr) {
+        return;
+    }
+    const ggml_tensor * base = t->view_src ? t->view_src : t;
+    if (base->data == nullptr) {
+        return;
+    }
+    const uintptr_t lo = (uintptr_t) base->data;
+    ggml_backend_cuda_sdma_note_main_range(cuda_ctx, lo, lo + ggml_nbytes(base));
+}
+
+static void ggml_backend_cuda_sdma_enqueue_copy(
+        ggml_backend_cuda_context * cuda_ctx,
+        const void * cur_base,
+        void * dst_ptr,
+        const void * src_ptr,
+        size_t size,
+        cudaMemcpyKind kind,
+        uintptr_t src_lo_track,
+        uintptr_t src_hi_track) {
+    if (cuda_ctx->sdma_stream == nullptr) {
+        ggml_cuda_set_device(cuda_ctx->device);
+        CUDA_CHECK(cudaStreamCreateWithFlags(&cuda_ctx->sdma_stream, cudaStreamNonBlocking));
+        for (int k = 0; k < ggml_backend_cuda_context::SDMA_EV_RING; ++k) {
+            CUDA_CHECK(cudaEventCreateWithFlags(&cuda_ctx->sdma_done_evs[k], cudaEventDisableTiming));
+            CUDA_CHECK(cudaEventCreateWithFlags(&cuda_ctx->sdma_war_evs[k],  cudaEventDisableTiming));
+        }
+    }
+    const uintptr_t lo = (uintptr_t) dst_ptr;
+    const uintptr_t hi = lo + size;
+    if (!cuda_ctx->sdma_need_war && !cuda_ctx->sdma_main_ranges.empty()) {
+        for (const auto & r : cuda_ctx->sdma_main_ranges) {
+            if ((r.lo < hi && lo < r.hi) ||
+                (src_hi_track > src_lo_track && r.lo < src_hi_track && src_lo_track < r.hi)) {
+                cuda_ctx->sdma_need_war = true;
+                break;
+            }
+        }
+    }
+    // Start a fresh event batch whenever a graph_compute ran, pending is empty, OR we switch to a
+    // different destination base tensor (e.g., prefetching split[i+1]'s down_exps right after split[i]'s
+    // up_exps) so each tensor gets its own completion event and split[i] never waits on split[i+1].
+    const bool new_batch = cuda_ctx->sdma_need_war || !cuda_ctx->sdma_in_flight || (cur_base != cuda_ctx->sdma_cur_tensor_base);
+    if (new_batch) {
+        if (cuda_ctx->sdma_cur_ev_dirty) {
+            CUDA_CHECK(cudaEventRecord(cuda_ctx->sdma_done_evs[cuda_ctx->sdma_cur_ev], cuda_ctx->sdma_stream));
+            cuda_ctx->sdma_cur_ev_dirty = false;
+        }
+        const int next_ev = cuda_ctx->sdma_done_next % ggml_backend_cuda_context::SDMA_EV_RING;
+        // Guard against event-ring wrap if >16 batches were queued without being consumed.
+        for (int k = (int) cuda_ctx->sdma_pending.size() - 1; k >= 0; --k) {
+            if (cuda_ctx->sdma_pending[k].ev_idx == next_ev) {
+                ggml_backend_cuda_sdma_wait_upto(cuda_ctx, k);
+                break;
+            }
+        }
+        cuda_ctx->sdma_cur_ev = next_ev;
+        cuda_ctx->sdma_done_next = (next_ev + 1) % ggml_backend_cuda_context::SDMA_EV_RING;
+        cuda_ctx->sdma_cur_tensor_base = cur_base;
+    }
+    // WAR/RAW guard: ensure any prior main-stream kernels finished reading dst or writing src.
+    if (cuda_ctx->sdma_need_war) {
+        const int war_ev = cuda_ctx->sdma_war_next;
+        cuda_ctx->sdma_war_next = (war_ev + 1) % ggml_backend_cuda_context::SDMA_EV_RING;
+        CUDA_CHECK(cudaEventRecord(cuda_ctx->sdma_war_evs[war_ev], cuda_ctx->stream()));
+        CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->sdma_stream, cuda_ctx->sdma_war_evs[war_ev], 0));
+        cuda_ctx->sdma_need_war = false;
+        cuda_ctx->sdma_main_ranges.clear();
+    }
+    CUDA_CHECK(cudaMemcpyAsync(dst_ptr, src_ptr, size, kind, cuda_ctx->sdma_stream));
+    cuda_ctx->sdma_cur_ev_dirty = true;
+    cuda_ctx->sdma_in_flight = true;
+
+    if (!new_batch && !cuda_ctx->sdma_pending.empty() && cuda_ctx->sdma_pending.back().ev_idx == cuda_ctx->sdma_cur_ev) {
+        // Merge destination sub-ranges within the same base tensor (cur_base) so sdma_pending stays O(1).
+        auto & back = cuda_ctx->sdma_pending.back();
+        if (lo >= (uintptr_t) cur_base && back.lo >= (uintptr_t) cur_base &&
+            hi - (uintptr_t) cur_base <= (size_t) 4ull * 1024 * 1024 * 1024 &&
+            back.hi - (uintptr_t) cur_base <= (size_t) 4ull * 1024 * 1024 * 1024) {
+            back.lo = std::min(back.lo, lo);
+            back.hi = std::max(back.hi, hi);
+        } else {
+            cuda_ctx->sdma_pending.push_back({ lo, hi, cuda_ctx->sdma_cur_ev });
+        }
+    } else {
+        cuda_ctx->sdma_pending.push_back({ lo, hi, cuda_ctx->sdma_cur_ev });
+    }
+    if (src_hi_track > src_lo_track) {
+        // Track D2D source range (e.g., MoE cache bank) so main-stream writes to src wait for sdma_stream.
+        bool found = false;
+        for (int k = (int) cuda_ctx->sdma_pending.size() - 1; k >= 0 && cuda_ctx->sdma_pending[k].ev_idx == cuda_ctx->sdma_cur_ev; --k) {
+            if (cuda_ctx->sdma_pending[k].lo == src_lo_track && cuda_ctx->sdma_pending[k].hi == src_hi_track) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            // Insert before back() so dst-range merging on back() continues to hit in O(1).
+            cuda_ctx->sdma_pending.insert(cuda_ctx->sdma_pending.end() - 1, { src_lo_track, src_hi_track, cuda_ctx->sdma_cur_ev });
+        }
+    }
+}
+
 static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
+    const uintptr_t lo = (uintptr_t) ((char *) tensor->data + offset);
+    const uintptr_t hi = lo + size;
+
+    // Keep small activation transfers (<= 256 KiB, e.g. experts_cpu) on main_stream to avoid cross-engine SDMA handoffs;
+    // host expert weight uploads (>= 1 MiB) still stream on sdma_stream.
+    if (ggml_cuda_moe_sdma_safe_enabled() && size >= 262144 && !ggml_cuda_internal_async_open(*cuda_ctx)) {
+        const void * cur_base = tensor->view_src ? tensor->view_src->data : tensor->data;
+        ggml_backend_cuda_sdma_enqueue_copy(
+                cuda_ctx, cur_base, (char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, 0, 0);
+        return;
+    }
+
+    ggml_backend_cuda_sdma_wait_range(cuda_ctx, lo, hi);
+
     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
+    ggml_backend_cuda_sdma_note_main_range(cuda_ctx, lo, hi);
 }
 
 static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
@@ -2401,7 +2715,11 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
+    const uintptr_t lo = (uintptr_t) ((const char *) tensor->data + offset);
+    ggml_backend_cuda_sdma_wait_range(cuda_ctx, lo, lo + size);
+
     CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
+    ggml_backend_cuda_sdma_note_main_range(cuda_ctx, lo, lo + size);
 }
 
 static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct ggml_tensor * tensor, const void * data,
@@ -2411,8 +2729,11 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
+    ggml_backend_cuda_sdma_wait_tensor(cuda_ctx, tensor);
+
     CUDA_CHECK(cudaMemcpy2DAsync(
         (char *) tensor->data + offset, stride_tensor, data, stride_data, size, n_copies, cudaMemcpyHostToDevice, cuda_ctx->stream()));
+    ggml_backend_cuda_sdma_note_main_tensor(cuda_ctx, tensor);
 }
 
 static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const struct ggml_tensor * tensor, void * data,
@@ -2422,8 +2743,11 @@ static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const 
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
+    ggml_backend_cuda_sdma_wait_tensor(cuda_ctx, tensor);
+
     CUDA_CHECK(cudaMemcpy2DAsync(
         data, stride_data, (const char *) tensor->data + offset, stride_tensor, size, n_copies, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
+    ggml_backend_cuda_sdma_note_main_tensor(cuda_ctx, tensor);
 }
 
 static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_backend_t backend_dst, const ggml_tensor * src, ggml_tensor * dst) {
@@ -2453,6 +2777,8 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
     }
 
     if (backend_src != backend_dst) {
+        ggml_backend_cuda_sdma_wait_tensor(cuda_ctx_src, src);
+        ggml_backend_cuda_sdma_wait_tensor(cuda_ctx_dst, dst);
         // the copy runs on the src stream, so it must wait for the work queued on the dst stream that still reads dst
         if (!cuda_ctx_dst->copy_event) {
             ggml_cuda_set_device(cuda_ctx_dst->device);
@@ -2486,9 +2812,26 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
 
         // wait on dst stream for the copy to complete
         CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx_dst->stream(), cuda_ctx_src->copy_event, 0));
+        cuda_ctx_src->sdma_need_war = true;
+        cuda_ctx_dst->sdma_need_war = true;
     } else {
         // src and dst are on the same backend
-        CUDA_CHECK(cudaMemcpyAsync(dst->data, src->data, ggml_nbytes(dst), cudaMemcpyDeviceToDevice, cuda_ctx_src->stream()));
+        const size_t nbytes = ggml_nbytes(dst);
+        if (ggml_cuda_moe_sdma_safe_enabled() && ggml_cuda_sdma_d2d_enabled() &&
+            nbytes >= 32768 && !ggml_cuda_internal_async_open(*cuda_ctx_src)) {
+            const void * cur_base = dst->view_src ? dst->view_src->data : dst->data;
+            const ggml_tensor * src_base = src->view_src ? src->view_src : src;
+            const uintptr_t src_lo = (uintptr_t) src_base->data;
+            const uintptr_t src_hi = src_lo + ggml_nbytes(src_base);
+            ggml_backend_cuda_sdma_enqueue_copy(
+                    cuda_ctx_src, cur_base, dst->data, src->data, nbytes, cudaMemcpyDeviceToDevice, src_lo, src_hi);
+        } else {
+            ggml_backend_cuda_sdma_wait_tensor(cuda_ctx_src, src);
+            ggml_backend_cuda_sdma_wait_tensor(cuda_ctx_src, dst);
+            CUDA_CHECK(cudaMemcpyAsync(dst->data, src->data, nbytes, cudaMemcpyDeviceToDevice, cuda_ctx_src->stream()));
+            ggml_backend_cuda_sdma_note_main_tensor(cuda_ctx_src, src);
+            ggml_backend_cuda_sdma_note_main_tensor(cuda_ctx_src, dst);
+        }
     }
     return true;
 }
@@ -2496,14 +2839,330 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
 static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
 
+    ggml_backend_cuda_sdma_wait_all(cuda_ctx);
     ggml_cuda_internal_async_serve(*cuda_ctx);
 
     CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+    cuda_ctx->sdma_need_war = false;
+    cuda_ctx->sdma_main_ranges.clear();
 
     GGML_UNUSED(backend);
 }
 
 #ifdef USE_CUDA_GRAPH
+// -----------------------------------------------------------------------------
+// Chunked MoE prefill streaming ring buffer (GGML_CUDA_MOE_STREAM_RING)
+// -----------------------------------------------------------------------------
+
+void ggml_cuda_moe_ring_get_config(int & n_slots, int & chunk_exp) {
+    static const int cfg_slots = []() {
+        const char * env = getenv("GGML_CUDA_MOE_STREAM_SLOTS");
+        if (env == nullptr || env[0] == '\0') {
+            return 3;
+        }
+        return std::max(2, std::min(ggml_backend_cuda_context::MOE_RING_MAX_SLOTS, atoi(env)));
+    }();
+    static const int cfg_chunk = []() {
+        const char * env = getenv("GGML_CUDA_MOE_STREAM_CHUNK");
+        if (env == nullptr || env[0] == '\0') {
+            return 180;
+        }
+        return std::max(16, std::min(360, atoi(env)));
+    }();
+    n_slots   = cfg_slots;
+    chunk_exp = cfg_chunk;
+}
+
+static bool ggml_cuda_node_is_host_streamed_mmid(const ggml_tensor * node) {
+    return node != nullptr &&
+           node->op == GGML_OP_MUL_MAT_ID &&
+           node->src[0] != nullptr &&
+           node->src[0]->buffer != nullptr &&
+           ggml_backend_buffer_is_host(node->src[0]->buffer);
+}
+
+void ggml_cuda_moe_ring_init_resources(ggml_backend_cuda_context & ctx) {
+    if (ctx.sdma_stream == nullptr) {
+        ggml_cuda_set_device(ctx.device);
+        CUDA_CHECK(cudaStreamCreateWithFlags(&ctx.sdma_stream, cudaStreamNonBlocking));
+        for (int k = 0; k < ggml_backend_cuda_context::SDMA_EV_RING; ++k) {
+            CUDA_CHECK(cudaEventCreateWithFlags(&ctx.sdma_done_evs[k], cudaEventDisableTiming));
+            CUDA_CHECK(cudaEventCreateWithFlags(&ctx.sdma_war_evs[k],  cudaEventDisableTiming));
+        }
+    }
+    if (!ctx.moe_ring.evs_init) {
+        ggml_cuda_set_device(ctx.device);
+        for (int k = 0; k < ggml_backend_cuda_context::MOE_RING_MAX_SLOTS; ++k) {
+            CUDA_CHECK(cudaEventCreateWithFlags(&ctx.moe_ring.ready_evs[k], cudaEventDisableTiming));
+            CUDA_CHECK(cudaEventCreateWithFlags(&ctx.moe_ring.free_evs[k],  cudaEventDisableTiming));
+        }
+        ctx.moe_ring.evs_init = true;
+    }
+}
+
+static bool ggml_cuda_moe_ring_inplace_enabled() {
+    static const bool enabled = []() {
+        const char * env = getenv("GGML_CUDA_MOE_RING_INPLACE");
+        return env == nullptr || env[0] == '\0' || atoi(env) != 0;
+    }();
+    return enabled;
+}
+
+static void ggml_cuda_moe_ring_ensure_loc(ggml_backend_cuda_context & ctx, int n_exp) {
+    auto & ring = ctx.moe_ring;
+    if (!ring.loc_evs_init) {
+        ggml_cuda_set_device(ctx.device);
+        for (int k = 0; k < ggml_backend_cuda_context::MOE_RING_HOST_SLOTS; ++k) {
+            CUDA_CHECK(cudaEventCreateWithFlags(&ring.loc_host_evs[k], cudaEventDisableTiming));
+            ring.loc_host_used[k] = false;
+        }
+        ring.loc_evs_init = true;
+    }
+    if (n_exp <= ring.loc_cap) {
+        return;
+    }
+    // Queued chunks hold raw pointers to these tables until MMQ consumes them.
+    GGML_ASSERT(ring.prefetched.empty());
+    ggml_cuda_set_device(ctx.device);
+    if (ring.loc_cap > 0) {
+        CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+    }
+    if (ctx.sdma_stream != nullptr) {
+        CUDA_CHECK(cudaStreamSynchronize(ctx.sdma_stream));
+    }
+    for (int k = 0; k < ggml_backend_cuda_context::MOE_RING_MAX_SLOTS; ++k) {
+        if (ring.loc_dev[k] != nullptr) {
+            CUDA_CHECK(cudaFree(ring.loc_dev[k]));
+            ring.loc_dev[k] = nullptr;
+        }
+    }
+    if (ring.loc_host_pool != nullptr) {
+        CUDA_CHECK(cudaFreeHost(ring.loc_host_pool));
+        ring.loc_host_pool = nullptr;
+    }
+    const int new_cap = std::max(n_exp, 512);
+    for (int k = 0; k < ggml_backend_cuda_context::MOE_RING_MAX_SLOTS; ++k) {
+        CUDA_CHECK(cudaMalloc((void **) &ring.loc_dev[k], size_t(new_cap) * sizeof(int32_t)));
+    }
+    CUDA_CHECK(cudaMallocHost((void **) &ring.loc_host_pool, size_t(ggml_backend_cuda_context::MOE_RING_HOST_SLOTS) * size_t(new_cap) * sizeof(int32_t)));
+    for (int k = 0; k < ggml_backend_cuda_context::MOE_RING_HOST_SLOTS; ++k) {
+        ring.loc_host_used[k] = false;
+    }
+    ring.loc_cap         = new_cap;
+    ring.loc_host_cursor = 0;
+}
+
+int ggml_cuda_moe_ring_copy_chunk(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * src0,
+        int e_start, int max_uncached,
+        char * dst_slot, int slot,
+        const char ** bank_ptr_out,
+        const int32_t ** expert_loc_out) {
+    const int    n_exp       = (int) src0->ne[2];
+    const size_t expert_size = src0->nb[2];
+    const char * host_base   = (const char *) src0->data;
+
+    *bank_ptr_out   = nullptr;
+    *expert_loc_out = nullptr;
+
+    void *          bank_ptr = nullptr;
+    const int32_t * slot_map = nullptr;
+    int32_t         n_slots  = 0;
+    const bool has_cache = ctx.moe_ring.cache_lookup_fn != nullptr &&
+        ctx.moe_ring.cache_lookup_fn(ctx.moe_ring.owner_backend, src0, &bank_ptr, &slot_map, &n_slots, ctx.moe_ring.cache_lookup_ud);
+
+    if (ggml_cuda_moe_ring_inplace_enabled() && has_cache && bank_ptr != nullptr && slot_map != nullptr && n_slots > 0) {
+        ggml_cuda_moe_ring_ensure_loc(ctx, n_exp);
+        auto & ring = ctx.moe_ring;
+        const int hslot = ring.loc_host_cursor;
+        ring.loc_host_cursor = (hslot + 1) % ggml_backend_cuda_context::MOE_RING_HOST_SLOTS;
+        if (ring.loc_host_used[hslot]) {
+            CUDA_CHECK(cudaEventSynchronize(ring.loc_host_evs[hslot]));
+        }
+        int32_t * loc_host = ring.loc_host_pool + size_t(hslot) * size_t(ring.loc_cap);
+
+        int e = e_start;
+        int compact_idx = 0;
+        while (e < n_exp && compact_idx < max_uncached) {
+            if (slot_map[e] >= 0 && slot_map[e] < n_slots) {
+                loc_host[e - e_start] = -(slot_map[e] + 1);
+            } else {
+                loc_host[e - e_start] = compact_idx++;
+            }
+            e++;
+        }
+        // Absorb any trailing cached experts so we never emit a tiny extra chunk of cache hits only.
+        while (e < n_exp && slot_map[e] >= 0 && slot_map[e] < n_slots) {
+            loc_host[e - e_start] = -(slot_map[e] + 1);
+            e++;
+        }
+        const int e_end = e;
+
+        // Coalesce contiguous runs of uncached host experts into minimal H2D transfers (zero D2D copies).
+        for (int i = e_start; i < e_end; ) {
+            const int loc = loc_host[i - e_start];
+            if (loc < 0) {
+                i++;
+                continue;
+            }
+            int run = 1;
+            while (i + run < e_end && loc_host[i + run - e_start] == loc + run) {
+                run++;
+            }
+            CUDA_CHECK(cudaMemcpyAsync(
+                dst_slot + size_t(loc) * expert_size,
+                host_base + size_t(i) * expert_size,
+                size_t(run) * expert_size,
+                cudaMemcpyHostToDevice, ctx.sdma_stream));
+            i += run;
+        }
+        if (compact_idx > 0) {
+            // Zero 512-byte tail padding after packed uncached experts so MMQ trailing over-reads never see NaN.
+            CUDA_CHECK(cudaMemsetAsync(dst_slot + size_t(compact_idx) * expert_size, 0, 512, ctx.sdma_stream));
+        }
+        CUDA_CHECK(cudaMemcpyAsync(
+            ring.loc_dev[slot], loc_host, size_t(e_end - e_start) * sizeof(int32_t),
+            cudaMemcpyHostToDevice, ctx.sdma_stream));
+        CUDA_CHECK(cudaEventRecord(ring.loc_host_evs[hslot], ctx.sdma_stream));
+        ring.loc_host_used[hslot] = true;
+
+        *bank_ptr_out   = (const char *) bank_ptr;
+        *expert_loc_out = ring.loc_dev[slot];
+        return e_end;
+    }
+
+    const int e_end = std::min(e_start + max_uncached, n_exp);
+    int next_h2d = e_start;
+    for (int e = e_start; e < e_end; ) {
+        if (has_cache && slot_map[e] >= 0 && slot_map[e] < n_slots) {
+            if (next_h2d < e) {
+                const size_t n_h2d = size_t(e - next_h2d);
+                CUDA_CHECK(cudaMemcpyAsync(
+                    dst_slot + size_t(next_h2d - e_start) * expert_size,
+                    host_base + size_t(next_h2d) * expert_size,
+                    n_h2d * expert_size,
+                    cudaMemcpyHostToDevice, ctx.sdma_stream));
+            }
+            int n_d2d = 1;
+            while (e + n_d2d < e_end && slot_map[e + n_d2d] == slot_map[e] + n_d2d && slot_map[e + n_d2d] < n_slots) {
+                n_d2d++;
+            }
+            CUDA_CHECK(cudaMemcpyAsync(
+                dst_slot + size_t(e - e_start) * expert_size,
+                (const char *) bank_ptr + size_t(slot_map[e]) * expert_size,
+                size_t(n_d2d) * expert_size,
+                cudaMemcpyDeviceToDevice, ctx.sdma_stream));
+            e += n_d2d;
+            next_h2d = e;
+        } else {
+            e++;
+        }
+    }
+    if (next_h2d < e_end) {
+        const size_t n_h2d = size_t(e_end - next_h2d);
+        CUDA_CHECK(cudaMemcpyAsync(
+            dst_slot + size_t(next_h2d - e_start) * expert_size,
+            host_base + size_t(next_h2d) * expert_size,
+            n_h2d * expert_size,
+            cudaMemcpyHostToDevice, ctx.sdma_stream));
+    }
+    // Zero 512-byte tail padding after the chunk so MMQ trailing over-reads never see NaN.
+    CUDA_CHECK(cudaMemsetAsync(dst_slot + size_t(e_end - e_start) * expert_size, 0, 512, ctx.sdma_stream));
+    return e_end;
+}
+
+void ggml_cuda_moe_ring_pump(ggml_backend_cuda_context & ctx) {
+    auto & ring = ctx.moe_ring;
+    if (ring.base_ptr == nullptr) {
+        return;
+    }
+    // Size once for the largest layer before queuing any pointers. Growing the
+    // tables during lookahead would invalidate earlier chunks still in the ring.
+    if (ring.prefetch_node_idx == 0 && ring.prefetch_next_e == 0 &&
+            ring.cache_lookup_fn && ggml_cuda_moe_ring_inplace_enabled()) {
+        int max_experts = 0;
+        for (const ggml_tensor * node : ring.upcoming_nodes) {
+            max_experts = std::max(max_experts, (int) node->src[0]->ne[2]);
+        }
+        if (max_experts > ring.loc_cap) {
+            ggml_cuda_moe_ring_ensure_loc(ctx, max_experts);
+        }
+    }
+    while ((int) ring.prefetched.size() < ring.n_slots && ring.prefetch_node_idx < ring.upcoming_nodes.size()) {
+        const ggml_tensor * node = ring.upcoming_nodes[ring.prefetch_node_idx];
+        const ggml_tensor * src0 = node->src[0];
+        const int n_exp   = (int) src0->ne[2];
+        const int e_start = ring.prefetch_next_e;
+
+        const int slot = ring.next_slot;
+        ring.next_slot = (slot + 1) % ring.n_slots;
+        if (ring.slot_used[slot]) {
+            CUDA_CHECK(cudaStreamWaitEvent(ctx.sdma_stream, ring.free_evs[slot], 0));
+        }
+
+        const char *    bank_ptr   = nullptr;
+        const int32_t * expert_loc = nullptr;
+        const int e_end = ggml_cuda_moe_ring_copy_chunk(
+            ctx, src0, e_start, ring.chunk_exp, ring.base_ptr + size_t(slot) * ring.slot_stride, slot, &bank_ptr, &expert_loc);
+        CUDA_CHECK(cudaEventRecord(ring.ready_evs[slot], ctx.sdma_stream));
+        ring.slot_used[slot] = true;
+        ring.prefetched.push_back({ node, e_start, e_end, slot, bank_ptr, expert_loc });
+
+        ring.prefetch_next_e = e_end;
+        if (ring.prefetch_next_e >= n_exp) {
+            ring.prefetch_node_idx++;
+            ring.prefetch_next_e = 0;
+        }
+    }
+}
+
+static void ggml_cuda_moe_ring_add_scratch(
+        ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
+    if (params == nullptr || params->add_scratch == nullptr || cgraph->n_nodes == 0) {
+        return;
+    }
+    int n_slots = 3;
+    int chunk_exp = 64;
+    ggml_cuda_moe_ring_get_config(n_slots, chunk_exp);
+
+    ggml_tensor * last_ring_node = nullptr;
+    size_t max_slot_bytes = 0;
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        ggml_tensor * node = cgraph->nodes[i];
+        if (ggml_cuda_node_is_host_streamed_mmid(node)) {
+            const ggml_tensor * src0 = node->src[0];
+            const size_t bytes = size_t(std::min<int64_t>(chunk_exp, src0->ne[2])) * src0->nb[2] + 512;
+            max_slot_bytes = std::max(max_slot_bytes, bytes);
+            last_ring_node = node;
+        }
+    }
+    if (last_ring_node == nullptr || max_slot_bytes == 0) {
+        return;
+    }
+    const size_t slot_stride = GGML_PAD(max_slot_bytes, 256);
+    const size_t total_bytes = size_t(n_slots) * slot_stride;
+    ggml_tensor * scratch = params->add_scratch(params->user_data, total_bytes, cgraph->nodes[0], last_ring_node);
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        ggml_tensor * node = cgraph->nodes[i];
+        if (ggml_cuda_node_is_host_streamed_mmid(node)) {
+            cuda_ctx->moe_ring.scratch_map[node] = scratch;
+        }
+    }
+}
+
+static void ggml_backend_cuda_set_moe_cache_lookup(
+        ggml_backend_t backend,
+        ggml_backend_cuda_context::moe_cache_lookup_fn_t fn,
+        void * user_data) {
+    if (!ggml_backend_is_cuda(backend)) {
+        return;
+    }
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    cuda_ctx->moe_ring.cache_lookup_fn = fn;
+    cuda_ctx->moe_ring.cache_lookup_ud = user_data;
+}
+
 static bool ggml_cuda_graph_debug_enabled() {
     static const bool enabled = ggml_cuda_env_flag("GGML_CUDA_GRAPH_DEBUG");
     return enabled;
@@ -2523,8 +3182,11 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
 
         // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
         if (node->op == GGML_OP_MUL_MAT_ID) {
+            if (ggml_cuda_node_is_host_streamed_mmid(node)) {
+                use_cuda_graph = false;
+            }
             const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
-            if (ggml_cuda_mul_mat_id_needs_sync(node, cc)) {
+            if (use_cuda_graph && ggml_cuda_mul_mat_id_needs_sync(node, cc)) {
                 // the mul_mat_id fallback path synchronizes the stream, so we cannot use CUDA graphs
                 // ref: https://github.com/ggml-org/llama.cpp/pull/18958
                 use_cuda_graph = false;
@@ -2569,6 +3231,11 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
         graph->node_props.resize(cgraph->n_nodes);
     }
 
+    static const bool src_type_check = [] {
+        const char * env = getenv("GGML_CUDA_GRAPH_SRC_TYPE_CHECK");
+        return env == nullptr || atoi(env) != 0;
+    }();
+
     for (int i = 0; i < cgraph->n_nodes; i++) {
         ggml_cuda_graph::node_properties prop = {};
         memcpy(&prop.node, cgraph->nodes[i], sizeof(ggml_tensor));
@@ -2583,6 +3250,9 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
                 prop.node_src_data_ptrs[j] = cgraph->nodes[i]->src[j]->data;
                 memcpy(prop.node_src_ne[j], cgraph->nodes[i]->src[j]->ne, sizeof(prop.node_src_ne[j]));
                 memcpy(prop.node_src_nb[j], cgraph->nodes[i]->src[j]->nb, sizeof(prop.node_src_nb[j]));
+                if (src_type_check) {
+                    prop.node_src_type[j] = cgraph->nodes[i]->src[j]->type;
+                }
             }
         }
 
@@ -2696,7 +3366,7 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
 }
 #endif // USE_CUDA_GRAPH
 
-static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
+static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key, const int sdma_cut_node) {
     bool graph_evaluated_or_captured = false;
 
     // flag used to determine whether it is an integrated_gpu
@@ -2712,6 +3382,12 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
     const int         chunk_size = ggml_cuda_graph_chunk_size();
     int               chunk_end  = chunk_size;
     size_t            n_chunks   = 0;
+    if (use_cuda_graph && cuda_graph_update_required) {
+        graph->sdma_wait_chunk_idx = -1;
+        graph->sdma_wait_node_idx  = 0;
+    }
+#else
+    GGML_UNUSED(sdma_cut_node);
 #endif // USE_CUDA_GRAPH
 
     const auto try_launch_concurrent_event = [&](const ggml_tensor * node) {
@@ -2801,9 +3477,74 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 stream_ctx.concurrent_events.clear();
             }
 
+            // Set up lookahead chunked MoE streaming ring if this graph contains host-streamed MUL_MAT_IDs.
+            ggml_cuda_pool_alloc<char> moe_ring_fallback_buf(cuda_ctx->pool());
+            if (!use_cuda_graph) {
+                auto & ring = cuda_ctx->moe_ring;
+                ring.upcoming_nodes.clear();
+                ring.prefetched.clear();
+                ring.base_ptr = nullptr;
+                ring.prefetch_node_idx = 0;
+                ring.prefetch_next_e   = 0;
+                ring.next_slot         = 0;
+                for (int k = 0; k < ggml_backend_cuda_context::MOE_RING_MAX_SLOTS; ++k) {
+                    ring.slot_used[k] = false;
+                }
+                int n_slots = 3;
+                int chunk_exp = 64;
+                ggml_cuda_moe_ring_get_config(n_slots, chunk_exp);
+                size_t max_slot_bytes = 0;
+                for (int i = 0; i < cgraph->n_nodes; ++i) {
+                    const ggml_tensor * n = cgraph->nodes[i];
+                    if ((n->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 && ggml_cuda_node_is_host_streamed_mmid(n)) {
+                        ring.upcoming_nodes.push_back(n);
+                        const size_t bytes = size_t(std::min<int64_t>(chunk_exp, n->src[0]->ne[2])) * n->src[0]->nb[2] + 512;
+                        max_slot_bytes = std::max(max_slot_bytes, bytes);
+                    }
+                }
+                if (!ring.upcoming_nodes.empty() && max_slot_bytes > 0) {
+                    ggml_cuda_moe_ring_init_resources(*cuda_ctx);
+                    ring.n_slots     = n_slots;
+                    ring.chunk_exp   = chunk_exp;
+                    ring.slot_stride = GGML_PAD(max_slot_bytes, 256);
+                    const size_t total_bytes = size_t(n_slots) * ring.slot_stride;
+
+                    auto it_s = ring.scratch_map.find(ring.upcoming_nodes[0]);
+                    if (it_s != ring.scratch_map.end() && it_s->second != nullptr &&
+                        it_s->second->data != nullptr && ggml_nbytes(it_s->second) >= total_bytes) {
+                        ring.base_ptr = (char *) it_s->second->data;
+                    } else {
+                        ring.base_ptr = moe_ring_fallback_buf.alloc(total_bytes);
+                    }
+                    // Wait for any prior compute work on main stream that may have used this scratch VRAM.
+                    CUDA_CHECK(cudaEventRecord(ring.free_evs[0], cuda_ctx->stream()));
+                    CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->sdma_stream, ring.free_evs[0], 0));
+                    // Pre-fill all ring slots on sdma_stream BEFORE node 0 runs (overlaps with GDN/Attn!).
+                    ggml_cuda_moe_ring_pump(*cuda_ctx);
+                }
+            }
+
+            // A wait on one fork cannot retire a pending upload for its siblings.
+            if (!use_cuda_graph && !stream_ctx.concurrent_events.empty()) {
+                ggml_backend_cuda_sdma_wait_graph(cuda_ctx, cgraph, 0, cgraph->n_nodes);
+            }
+            int next_sdma_node = 0;
             for (int i = 0; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
 #ifdef USE_CUDA_GRAPH
+                // Split graph capture right before sdma_cut_node (first MUL_MAT_ID reading a MoE bank) so the
+                // hardware stream-wait on sdma_done_ev ALWAYS executes outside graph capture on every replay.
+                if (use_cuda_graph && sdma_cut_node > 0 && i >= sdma_cut_node && graph->sdma_wait_chunk_idx < 0 &&
+                    !is_concurrent_event_active && !ggml_cuda_internal_async_open(*cuda_ctx)) {
+                    ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++);
+                    graph->sdma_wait_chunk_idx = (int) n_chunks;
+                    graph->sdma_wait_node_idx  = i;
+                    ggml_backend_cuda_sdma_wait_graph(cuda_ctx, cgraph, i, cgraph->n_nodes);
+                    CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
+                    if (chunk_size > 0) {
+                        chunk_end = i + chunk_size;
+                    }
+                } else
                 // fused nodes are skipped together, so a cut never splits a fusion
                 // a concurrent region must join before its capture can end
                 if (use_cuda_graph && chunk_size > 0 && i >= chunk_end && !is_concurrent_event_active && !ggml_cuda_internal_async_open(*cuda_ctx)) {
@@ -2852,13 +3593,43 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     continue;
                 }
 
+                if (!use_cuda_graph) {
+                    ggml_backend_cuda_sdma_wait_node(cuda_ctx, node);
+                }
+                GGML_ASSERT(!ggml_cuda_sdma_node_overlaps(cuda_ctx, node));
+
                 ggml_cuda_internal_async_join(*cuda_ctx, node);
 
-                int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+                int nodes_to_skip = 0;
+                if (!ggml_cuda_fusion_disabled()) {
+                    // try_fuse launches immediately. Keep any later node that needs a
+                    // wait outside its view, so that node will first run wait_node.
+                    // Uploads can only retire during this walk. Scan each node once.
+                    int end = cgraph->n_nodes;
+                    if (!use_cuda_graph && cuda_ctx->sdma_in_flight) {
+                        if (next_sdma_node <= i) {
+                            next_sdma_node = i + 1;
+                            while (next_sdma_node < end && !ggml_cuda_sdma_node_overlaps(cuda_ctx, cgraph->nodes[next_sdma_node])) {
+                                ++next_sdma_node;
+                            }
+                        }
+                        end = next_sdma_node;
+                    } else if (use_cuda_graph && i < sdma_cut_node) {
+                        end = sdma_cut_node;
+                    }
+                    if (end < cgraph->n_nodes) {
+                        ggml_cgraph prefix = *cgraph; // retain the full graph's use counts
+                        prefix.n_nodes = end;
+                        nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, &prefix, i);
+                    } else {
+                        nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+                    }
+                }
 
                 // only the first node of a fused group can join
                 for (int j = i + 1; j <= i + nodes_to_skip; ++j) {
                     GGML_ASSERT(!ggml_cuda_internal_async_reads(*cuda_ctx, cgraph->nodes[j]));
+                    GGML_ASSERT(!ggml_cuda_sdma_node_overlaps(cuda_ctx, cgraph->nodes[j]));
                 }
 
                 if (nodes_to_skip != 0) {
@@ -2881,7 +3652,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     if (node->src[j] != nullptr) {
                         assert(node->src[j]->buffer);
                         assert(node->src[j]->buffer->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) ||
-                               (integrated && ggml_backend_buft_is_cuda_host(node->src[j]->buffer->buft)));
+                               (integrated && ggml_backend_buft_is_cuda_host(node->src[j]->buffer->buft)) ||
+                               (j == 0 && ggml_cuda_node_is_host_streamed_mmid(node)));
                     }
                 }
 #else
@@ -2900,6 +3672,12 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             }
 
             ggml_cuda_internal_async_join(*cuda_ctx, nullptr);
+
+            if (cuda_ctx->moe_ring.base_ptr != nullptr) {
+                GGML_ASSERT(cuda_ctx->moe_ring.prefetched.empty());
+                cuda_ctx->moe_ring.base_ptr = nullptr;
+                cuda_ctx->moe_ring.upcoming_nodes.clear();
+            }
         }
 
 #ifdef USE_CUDA_GRAPH
@@ -2924,8 +3702,25 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
     if (use_cuda_graph && !cuda_graph_update_required) {
         // the chunks were launched during capture, otherwise launch them here
-        for (cudaGraphExec_t instance : graph->instances) {
-            CUDA_CHECK(cudaGraphLaunch(instance, cuda_ctx->stream()));
+        const bool has_split_cut =
+            graph->sdma_wait_chunk_idx > 0 &&
+            graph->sdma_wait_chunk_idx < (int) graph->instances.size() &&
+            graph->sdma_wait_node_idx > 0 &&
+            graph->sdma_wait_node_idx <= cgraph->n_nodes;
+        if (cuda_ctx->sdma_in_flight) {
+            if (has_split_cut) {
+                // Only wait before Chunk 0 if Chunk 0 itself overlaps an in-flight SDMA range.
+                ggml_backend_cuda_sdma_wait_graph(cuda_ctx, cgraph, 0, graph->sdma_wait_node_idx);
+            } else {
+                // Wait ONLY for pending SDMA batches that overlap this graph (never blocking next split's prefetch).
+                ggml_backend_cuda_sdma_wait_graph(cuda_ctx, cgraph, 0, cgraph->n_nodes);
+            }
+        }
+        for (size_t ci = 0; ci < graph->instances.size(); ++ci) {
+            if (has_split_cut && (int) ci == graph->sdma_wait_chunk_idx && cuda_ctx->sdma_in_flight) {
+                ggml_backend_cuda_sdma_wait_graph(cuda_ctx, cgraph, graph->sdma_wait_node_idx, cgraph->n_nodes);
+            }
+            CUDA_CHECK(cudaGraphLaunch(graph->instances[ci], cuda_ctx->stream()));
         }
 #else
         GGML_UNUSED(graph_key);
@@ -3001,7 +3796,50 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     }
 #endif // USE_CUDA_GRAPH
 
+    int sdma_cut_node = -1;
     if (use_cuda_graph && cuda_graph_update_required) {
+        if (ggml_cuda_moe_sdma_safe_enabled()) {
+            // Find the first MUL_MAT_ID node after at least one earlier compute node so chunk 0
+            // overlaps with sdma_stream and chunk 1 waits cleanly outside capture.
+            bool seen_compute = false;
+            bool prefix_safe  = true;
+            for (int i = 0; i < cgraph->n_nodes; ++i) {
+                const ggml_tensor * n = cgraph->nodes[i];
+                if (ggml_cuda_is_view_or_noop(n) || (n->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+                    continue;
+                }
+                if (n->op == GGML_OP_MUL_MAT_ID && seen_compute) {
+                    sdma_cut_node = i;
+                    break;
+                }
+                bool custom_unsafe = false;
+                if (n->op == GGML_OP_CUSTOM) {
+                    const char * cid = ggml_internal_op_id(n);
+                    custom_unsafe = !cid || (
+                        strcmp(cid, "ggml_internal_top_k_rows") != 0 &&
+                        strcmp(cid, "ggml_internal_top_k_rows_to_mask") != 0 &&
+                        strcmp(cid, "ggml_internal_top_k_live") != 0 &&
+                        strcmp(cid, "ggml_internal_top_k_filter_live") != 0 &&
+                        strcmp(cid, "ggml_internal_concat_dim1_n") != 0 &&
+                        strcmp(cid, "ggml_internal_moe_split_ids") != 0);
+                }
+                if (ggml_cuda_sdma_node_overlaps(cuda_ctx, n) || custom_unsafe) {
+                    prefix_safe = false;
+                    break;
+                }
+                seen_compute = true;
+            }
+            if (!prefix_safe || sdma_cut_node <= 0) {
+                sdma_cut_node = -1;
+            }
+        }
+        // If we cannot guarantee a clean deferred cut (or concurrent events may span it), wait BEFORE capture
+        // ONLY for pending SDMA batches that overlap this graph (never blocking next split's prefetched weights).
+        if (cuda_ctx->sdma_in_flight && (sdma_cut_node <= 0 || !cuda_ctx->stream_context().concurrent_events.empty())) {
+            ggml_backend_cuda_sdma_wait_graph(cuda_ctx, cgraph, 0, cgraph->n_nodes);
+            sdma_cut_node = -1;
+        }
+
         // Start CUDA graph capture
         {
             std::lock_guard<std::mutex> lock(ggml_cuda_lock);
@@ -3011,7 +3849,11 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
     }
 
-    ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph_key);
+    ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph_key, sdma_cut_node);
+
+    // Next H2D upload on sdma_stream must wait for this main-stream work before overwriting VRAM (WAR).
+    cuda_ctx->sdma_need_war = true;
+    cuda_ctx->sdma_main_ranges.clear();
 
     // [TAG_CONVERT_SCRATCH]
     cuda_ctx->convert_scratch_clear();
@@ -3022,6 +3864,9 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 static void ggml_backend_cuda_event_record(ggml_backend_t backend, ggml_backend_event_t event) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
 
+    // Ensure external events (e.g. direct-IO staging slot reuse) observe in-flight sdma_stream copies too.
+    ggml_backend_cuda_sdma_wait_all(cuda_ctx);
+
     CUDA_CHECK(cudaEventRecord((cudaEvent_t)event->context, cuda_ctx->stream()));
 }
 
@@ -3030,6 +3875,7 @@ static void ggml_backend_cuda_event_wait(ggml_backend_t backend, ggml_backend_ev
 
     if (ggml_backend_is_cuda(backend)) {
         CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), (cudaEvent_t)event->context, 0));
+        cuda_ctx->sdma_need_war = true;
     } else {
 #if 0
         // untested
@@ -3054,6 +3900,8 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
     ggml_cuda_internal_async_reorder(cgraph);
+
+    ggml_cuda_moe_ring_add_scratch(cuda_ctx, cgraph, params);
 
     if (!ggml_cuda_fusion_disabled()) {
         // add alloc deps for performance positive fusions. This may increase the overall compute buffer size.
@@ -4114,8 +4962,25 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 }
             }
             return true;
-        case GGML_OP_GATED_DELTA_NET:
-            return ggml_are_same_stride(op->src[0], op->src[1]);
+        case GGML_OP_GATED_DELTA_NET: {
+            const ggml_tensor * q = op->src[0];
+            const ggml_tensor * k = op->src[1];
+            const ggml_tensor * v = op->src[2];
+            const ggml_tensor * g = op->src[3];
+            const ggml_tensor * state = op->src[5];
+            const int64_t S_v = state->ne[0];
+            if (S_v != 16 && S_v != 32 && S_v != 64 && S_v != 128) {
+                return false;
+            }
+            const int64_t n_tokens = k->ne[2];
+            const bool q_compact = q->ne[2] != n_tokens;
+            const bool v_packed_hh = v->ne[2] != n_tokens || v->ne[3] != state->ne[3];
+            if ((q_compact || v_packed_hh) &&
+                (S_v != 128 || g->ne[0] != 1 || ggml_get_op_params_i32(op, 0) != 1 || n_tokens % 3 != 0)) {
+                return false;
+            }
+            return q_compact || ggml_are_same_stride(q, k);
+        }
         case GGML_OP_DSV4_HC_COMB:
             return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
                 op->src[2]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32;
@@ -4349,6 +5214,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_cuda_get_features;
     }
+    if (strcmp(name, "ggml_backend_set_moe_cache_lookup") == 0) {
+        return (void *)ggml_backend_cuda_set_moe_cache_lookup;
+    }
     return nullptr;
 }
 
@@ -4433,6 +5301,7 @@ ggml_backend_t ggml_backend_cuda_init(int device) {
         /* .device  = */ ggml_backend_reg_dev_get(ggml_backend_cuda_reg(), device),
         /* .context = */ ctx,
     };
+    ctx->moe_ring.owner_backend = cuda_backend;
 
     return cuda_backend;
 }

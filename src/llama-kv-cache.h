@@ -166,6 +166,9 @@ public:
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) override;
 
+    // see swa_keep_all
+    void set_swa_keep_all(bool value) { swa_keep_all = value; }
+
     //
     // llama_kv_cache specific API
     //
@@ -216,12 +219,20 @@ public:
     // padded length of the longest cell list of the slices; 0 if kv_rows are not used (multiple streams)
     uint32_t get_n_kv_rows(const llama_ubatch & ubatch) const;
 
+    // Upper bound on the number of cells visible to each standard causal SWA query, or 0 if unknown.
+    int32_t get_n_kv_max_swa(const llama_ubatch & ubatch, uint32_t n_kv) const;
+
     // get views of the current state of the cache
     ggml_tensor * get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
     ggml_tensor * get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
 
     ggml_tensor * get_k_scale(int32_t il) const;
     ggml_tensor * get_v_scale(int32_t il) const;
+
+    // compact per-cell metadata for implicit lightning-indexer masking: I32 [4, n_kv] { pos, seq_lo32, seq_hi32, 0 }
+    bool          has_cell_meta() const;
+    ggml_tensor * get_cell_meta(ggml_context * ctx, uint32_t n_kv) const;
+    void          sync_cell_meta() const;
 
     // store k_cur and v_cur in the cache based on the provided head location
     ggml_tensor * cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il, const slot_info & sinfo) const;
@@ -314,6 +325,9 @@ private:
     const uint32_t n_seq_max = 1;
     const uint32_t n_stream  = 1;
 
+    // full-size SWA cache (--swa-full): do not recycle or skip cells outside the window, the attention mask still uses n_swa
+    bool swa_keep_all = false;
+
     // SWA
     const uint32_t n_swa = 0;
 
@@ -361,6 +375,12 @@ private:
 
     // TODO: temporary until we refactor to be able to share the same cells between 2 kv caches [TAG_KV_CACHE_SHARE_CELLS]
     llama_kv_cache * other;
+
+    // optional persistent GPU metadata tensor for single-stream implicit indexer masking (16 MiB @ 1M ctx)
+    ggml_tensor * cell_meta = nullptr;
+    mutable std::vector<int32_t>  cell_meta_host;
+    mutable std::vector<uint32_t> cell_meta_dirty_idxs;
+    mutable bool                  cell_meta_full_dirty = true;
 
     std::shared_ptr<llama_kv_cells_vec> v_cells_impl;
 
@@ -454,6 +474,7 @@ public:
 
     uint32_t get_n_kv() const;
     uint32_t get_n_kv_rows() const;
+    int32_t  get_n_kv_max_swa() const;
 
     ggml_type type_k() const;
     ggml_type type_v() const;
@@ -464,6 +485,10 @@ public:
 
     ggml_tensor * get_k_scale(int32_t il) const;
     ggml_tensor * get_v_scale(int32_t il) const;
+
+    bool          has_cell_meta() const;
+    ggml_tensor * get_cell_meta(ggml_context * ctx) const;
+    void          sync_cell_meta() const;
 
     // store k_cur and v_cur in the cache based on the provided head location
     // note: the heads in k_cur and v_cur should be laid out contiguously in memory
@@ -531,4 +556,7 @@ private:
 
     // see llama_kv_cache::get_n_kv_rows
     uint32_t n_kv_rows = 0;
+
+    // A full-cache context has no real ubatch to check during graph reservation.
+    int32_t n_kv_max_swa = 0;
 };

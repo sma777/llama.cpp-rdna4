@@ -4,6 +4,8 @@
 #include "convert.cuh"
 #include "mmid.cuh"
 
+#include <cstdlib>
+
 // To reduce shared memory use, store "it" and "iex_used" with 22/10 bits each.
 struct mm_ids_helper_store {
     uint32_t data;
@@ -365,13 +367,274 @@ static void launch_mm_ids_helper_switch_n_expert_used(
     }
 }
 
+static bool ggml_cuda_mm_ids_fast_enabled() {
+    static const bool enabled = []() {
+        const char * env = std::getenv("GGML_CUDA_MM_IDS_FAST");
+        return env == nullptr || std::atoi(env) != 0;
+    }();
+    return enabled;
+}
+
+// Fast 3-stage deterministic parallel mm_ids_helper for large MoE batches (n_experts <= 2048, !tiles_by_col).
+// Replaces 360+ single-warp blocks scanning all ids[] twice with 64 x 256-thread blocks (~50x faster on RDNA 4).
+template <ggml_type type_dst>
+__launch_bounds__(256, 2)
+static __global__ void mm_ids_fast_hist_zero(
+        const int32_t * __restrict__ ids,
+        int32_t * __restrict__ block_hist,
+        const int n_experts, const int n_tokens, const int n_expert_used, const int si1,
+        ggml_cuda_float_type_t<type_dst> * __restrict__ dst, const int nrows,
+        const int64_t stride_channel_dst, const int64_t stride_col_dst) {
+    typedef ggml_cuda_float_type_t<type_dst> dst_t;
+    const int tid = threadIdx.x;
+    const int bid = blockIdx.x;
+    const int B   = gridDim.x;
+    const int S   = n_experts + 1;
+
+    extern __shared__ int32_t smem_hist[];
+    __shared__ int any_skipped;
+    if (tid == 0) {
+        any_skipped = 0;
+    }
+    for (int bin = tid; bin < S; bin += 256) {
+        smem_hist[bin] = 0;
+    }
+    __syncthreads();
+
+    const int t_start = (int) ((int64_t(bid)     * n_tokens) / B);
+    const int t_end   = (int) ((int64_t(bid + 1) * n_tokens) / B);
+    const int n_local = (t_end - t_start) * n_expert_used;
+
+    for (int idx = tid; idx < n_local; idx += 256) {
+        const int it  = t_start + idx / n_expert_used;
+        const int iex = idx % n_expert_used;
+        const int e   = ids[it * si1 + iex];
+        const int bin = e < 0 ? 0 : (e + 1);
+        atomicAdd(&smem_hist[bin], 1);
+        if (e < 0) {
+            atomicOr(&any_skipped, 1);
+        }
+    }
+    __syncthreads();
+
+    int32_t * bh_row = block_hist + int64_t(bid) * S;
+    for (int bin = tid; bin < S; bin += 256) {
+        bh_row[bin] = smem_hist[bin];
+    }
+
+    if (any_skipped != 0 && dst != nullptr) {
+        for (int it = t_start; it < t_end; ++it) {
+            for (int iex = 0; iex < n_expert_used; ++iex) {
+                if (ids[it * si1 + iex] >= 0) {
+                    continue;
+                }
+                dst_t * dst_row = dst + int64_t(it) * stride_col_dst + int64_t(iex) * stride_channel_dst;
+                for (int i = tid; i < nrows; i += 256) {
+                    dst_row[i] = ggml_cuda_cast<dst_t>(0.0f);
+                }
+            }
+        }
+    }
+}
+
+__launch_bounds__(256, 1)
+static __global__ void mm_ids_fast_prefix_tiles(
+        int32_t * __restrict__ block_hist,
+        int32_t * __restrict__ bin_offsets,
+        ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec,
+        int32_t * __restrict__ expert_tile_range,
+        const int B, const int n_experts, const int tile_width) {
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr int nwarps    = 256 / warp_size;
+
+    const int tid  = threadIdx.x;
+    const int warp = tid / warp_size;
+    const int lane = tid % warp_size;
+    const int S    = n_experts + 1;
+
+    extern __shared__ int32_t smem[];
+    int32_t * smem_totals = smem;
+    int32_t * smem_off    = smem + S;
+
+    // 1. Exclusive prefix sum across blocks b = 0..B-1 for each bin in parallel.
+    for (int bin = tid; bin < S; bin += 256) {
+        int sum = 0;
+        for (int b = 0; b < B; ++b) {
+            const int c = block_hist[int64_t(b) * S + bin];
+            block_hist[int64_t(b) * S + bin] = sum;
+            sum += c;
+        }
+        smem_totals[bin] = sum;
+    }
+    __syncthreads();
+
+    // 2. Exclusive prefix sum across bins 0..S-1 (exact nex_prev for expert = bin - 1).
+    __shared__ int warp_sums[nwarps];
+    int running = 0;
+    for (int base = 0; base < S; base += 256) {
+        const int idx  = base + tid;
+        const int val  = idx < S ? smem_totals[idx] : 0;
+        const int incl = warp_prefix_inclusive_sum<int, warp_size>(val);
+        if (lane == warp_size - 1) {
+            warp_sums[warp] = incl;
+        }
+        __syncthreads();
+
+        int warp_off  = 0;
+        int block_sum = 0;
+#pragma unroll
+        for (int w = 0; w < nwarps; ++w) {
+            const int ws = warp_sums[w];
+            if (w < warp) {
+                warp_off += ws;
+            }
+            block_sum += ws;
+        }
+
+        if (idx < S) {
+            const int off = running + warp_off + incl - val;
+            smem_off[idx]    = off;
+            bin_offsets[idx] = off;
+        }
+        running += block_sum;
+        __syncthreads();
+    }
+    if (tid == 0) {
+        bin_offsets[S] = running;
+    }
+
+    // 3. Emit tile_spec identically to upstream mm_ids_helper.
+    for (int bin = tid; bin < S; bin += 256) {
+        const int expert   = bin == 0 ? -1 : (bin - 1);
+        const int nex_prev = smem_off[bin];
+        const int n_dumped = smem_totals[bin];
+
+        int col_low  = nex_prev;
+        int col_high = nex_prev + min(tile_width, n_dumped);
+
+        while (col_high > ((col_low + tile_width - 1) / tile_width) * tile_width) {
+            const int tidx = (col_low + tile_width - 1) / tile_width + max(expert, 0);
+            tile_spec[tidx] = {expert, col_low, expert < 0 ? col_low : col_high, /*padding =*/ 0};
+            col_low  = col_high;
+            col_high = min(col_high + tile_width, nex_prev + n_dumped);
+        }
+
+        if (expert >= 0) {
+            const int tidx = (nex_prev + n_dumped + tile_width - 1) / tile_width + expert;
+            tile_spec[tidx] = {expert, col_low, col_high, /*padding =*/ 0};
+        }
+    }
+
+    // 4. Optional per-expert tile range [expert_tile_range[e], expert_tile_range[e + 1]) in tile_spec.
+    if (expert_tile_range != nullptr) {
+        for (int e = tid; e <= n_experts; e += 256) {
+            const int p_e = e < n_experts ? smem_off[e + 1] : running;
+            expert_tile_range[e] = (p_e + tile_width - 1) / tile_width + e;
+        }
+    }
+}
+
+__launch_bounds__(256, 2)
+static __global__ void mm_ids_fast_scatter(
+        const int32_t * __restrict__ ids,
+        const int32_t * __restrict__ block_hist,
+        const int32_t * __restrict__ bin_offsets,
+        int32_t * __restrict__ ids_src1,
+        int32_t * __restrict__ ids_dst,
+        const int n_experts, const int n_tokens, const int n_expert_used,
+        const int nchannels_y, const int si1, const int sis1, const bool write_inverse) {
+    const int tid = threadIdx.x;
+    const int bid = blockIdx.x;
+    const int B   = gridDim.x;
+    const int S   = n_experts + 1;
+
+    extern __shared__ int32_t smem_cursor[];
+    const int32_t * bh_row = block_hist + int64_t(bid) * S;
+    for (int bin = tid; bin < S; bin += 256) {
+        smem_cursor[bin] = bin_offsets[bin] + bh_row[bin];
+    }
+    __syncthreads();
+
+    const int t_start = (int) ((int64_t(bid)     * n_tokens) / B);
+    const int t_end   = (int) ((int64_t(bid + 1) * n_tokens) / B);
+    const int n_local = (t_end - t_start) * n_expert_used;
+
+    for (int idx = tid; idx < n_local; idx += 256) {
+        const int it  = t_start + idx / n_expert_used;
+        const int iex = idx % n_expert_used;
+        const int e   = ids[it * si1 + iex];
+        const int bin = e < 0 ? 0 : (e + 1);
+        const int pos = atomicAdd(&smem_cursor[bin], 1);
+        ids_dst[pos] = it * n_expert_used + iex;
+        if (write_inverse) {
+            ids_src1[it * n_expert_used + iex] = pos;
+        } else {
+            ids_src1[pos] = it * sis1 + iex % nchannels_y;
+        }
+    }
+}
+
+template <ggml_type type_dst>
+static void launch_mm_ids_fast(
+        const int32_t * __restrict__ ids,
+        int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst, ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec,
+        const int n_experts, const int n_tokens, const int n_expert_used, const int nchannels_y, const int tile_width,
+        const int si1, const int sis1, const bool write_inverse,
+        ggml_cuda_float_type_t<type_dst> * __restrict__ dst, const int nrows, const int64_t stride_channel_dst, const int64_t stride_col_dst,
+        cudaStream_t stream, ggml_cuda_pool & pool, int32_t * __restrict__ expert_tile_range) {
+    const int B = std::min(64, std::max(1, n_tokens));
+    const int S = n_experts + 1;
+
+    ggml_cuda_pool_alloc<int32_t> scratch(pool, size_t(B) * S + (S + 1));
+    int32_t * block_hist  = scratch.get();
+    int32_t * bin_offsets = block_hist + size_t(B) * S;
+
+    const size_t smem_1 = size_t(S) * sizeof(int32_t);
+    const size_t smem_2 = size_t(2 * S) * sizeof(int32_t);
+
+    mm_ids_fast_hist_zero<type_dst><<<dim3(B, 1, 1), dim3(256, 1, 1), smem_1, stream>>>(
+        ids, block_hist, n_experts, n_tokens, n_expert_used, si1,
+        dst, nrows, stride_channel_dst, stride_col_dst);
+
+    mm_ids_fast_prefix_tiles<<<dim3(1, 1, 1), dim3(256, 1, 1), smem_2, stream>>>(
+        block_hist, bin_offsets, tile_spec, expert_tile_range, B, n_experts, tile_width);
+
+    mm_ids_fast_scatter<<<dim3(B, 1, 1), dim3(256, 1, 1), smem_1, stream>>>(
+        ids, block_hist, bin_offsets, ids_src1, ids_dst,
+        n_experts, n_tokens, n_expert_used, nchannels_y, si1, sis1, write_inverse);
+}
+
 void ggml_cuda_launch_mm_ids_helper(
         const int32_t * __restrict__ ids,
         int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst, ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec,
         const int n_experts, const int n_tokens, const int n_expert_used, const int nchannels_y, const int tile_width,
         const int si1, const int sis1, const bool write_inverse,
         void * __restrict__ dst, const int nrows, const int64_t stride_channel_dst, const int64_t stride_col_dst, const ggml_type type_dst,
-        cudaStream_t stream) {
+        cudaStream_t stream,
+        ggml_cuda_pool * pool,
+        int32_t * __restrict__ expert_tile_range) {
+    const bool tiles_by_col = ggml_cuda_mm_ids_tiles_by_col(n_experts, int64_t(n_tokens) * n_expert_used, tile_width);
+    const bool use_fast = pool != nullptr && !tiles_by_col && n_experts <= 2048 &&
+        (expert_tile_range != nullptr || (ggml_cuda_mm_ids_fast_enabled() && n_tokens >= 256 && n_experts >= 64));
+
+    if (use_fast) {
+        switch (type_dst) {
+            case GGML_TYPE_F32:
+                launch_mm_ids_fast<GGML_TYPE_F32>(ids, ids_src1, ids_dst, tile_spec,
+                    n_experts, n_tokens, n_expert_used, nchannels_y, tile_width, si1, sis1, write_inverse,
+                    (float *) dst, nrows, stride_channel_dst, stride_col_dst, stream, *pool, expert_tile_range);
+                return;
+            case GGML_TYPE_BF16:
+                launch_mm_ids_fast<GGML_TYPE_BF16>(ids, ids_src1, ids_dst, tile_spec,
+                    n_experts, n_tokens, n_expert_used, nchannels_y, tile_width, si1, sis1, write_inverse,
+                    (nv_bfloat16 *) dst, nrows, stride_channel_dst, stride_col_dst, stream, *pool, expert_tile_range);
+                return;
+            default:
+                GGML_ABORT("fatal error");
+        }
+    }
+
+    GGML_ASSERT(expert_tile_range == nullptr && "expert_tile_range requires fast mm_ids path");
     switch (type_dst) {
         case GGML_TYPE_F32:
             launch_mm_ids_helper_switch_n_expert_used<GGML_TYPE_F32>(ids, ids_src1, ids_dst, tile_spec,

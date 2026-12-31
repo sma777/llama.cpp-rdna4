@@ -1,5 +1,6 @@
 #include "common-context.cuh"
 #include "fattn-tile.cuh"
+#include <cstdlib>
 
 template <ggml_type type_K, ggml_type type_V>
 static void ggml_cuda_flash_attn_ext_tile_switch_head_size(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -75,9 +76,19 @@ static void ggml_cuda_flash_attn_ext_tile_switch_head_size(ggml_backend_cuda_con
     }
 }
 
+#ifdef GGML_USE_HIP
+static bool ggml_cuda_flash_attn_ext_tile_sparse_quant_enabled() {
+    static const bool enabled = []() {
+        const char * env = std::getenv("GGML_CUDA_FA_TILE_SPARSE_QUANT");
+        return !env || std::atoi(env) != 0;
+    }();
+    return enabled;
+}
+#endif // GGML_USE_HIP
+
 // The kernel reads K and V as they are if it is compiled for their types and Q has few columns per KV head,
 // otherwise they are converted to FP16 on the host.
-// Quantized data is read in whole blocks. Sparse attention is only implemented for FP16 data.
+// Quantized data is read in whole blocks. On HIP, sparse attention also reads quantized K/V directly unless disabled.
 bool ggml_cuda_flash_attn_ext_tile_can_use_quant(const int cc, const ggml_tensor * dst) {
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
@@ -89,7 +100,10 @@ bool ggml_cuda_flash_attn_ext_tile_can_use_quant(const int cc, const ggml_tensor
     }
 
 #ifdef GGML_USE_HIP
-    return !ggml_cuda_flash_attn_ext_tile_shall_use_sparse(cc, dst, K->ne[0], V->ne[0]);
+    if (dst->src[5] || ggml_cuda_flash_attn_ext_tile_shall_use_sparse(cc, dst, K->ne[0], V->ne[0])) {
+        return ggml_cuda_flash_attn_ext_tile_sparse_quant_enabled();
+    }
+    return true;
 #else
     // with Turing tensor cores the kernel is compiled for quantized K/V only with an indexed bias, see flash_attn_tile
     return !turing_mma_available(cc) || ggml_flash_attn_ext_bias_is_indexed(dst);

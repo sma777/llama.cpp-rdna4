@@ -1448,3 +1448,13 @@ void quantize_row_iq4_xs(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, 
     assert(k % QK_K == 0);
     quantize_iq4_xs(x, y, 1, k, NULL);
 }
+
+#if !defined(__x86_64__) && !defined(_M_X64) && !defined(__i386__) && !defined(_M_IX86)
+void ggml_vec_dot_mxfp4_q8_0_4xm(int n, int nr, int m, float * GGML_RESTRICT out, int out_stride, const void * GGML_RESTRICT vx, size_t bx, const void * const * vys) {
+    for (int t = 0; t < m; ++t) {
+        for (int r = 0; r < nr; ++r) {
+            ggml_vec_dot_mxfp4_q8_0(n, &out[t * out_stride + r], 0, (const char *) vx + (size_t) r * bx, 0, vys[t], 0, 1);
+        }
+    }
+}
+#endif

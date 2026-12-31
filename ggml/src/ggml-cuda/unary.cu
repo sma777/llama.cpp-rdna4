@@ -3,6 +3,8 @@
 #include "unary.cuh"
 #include "convert.cuh"
 
+#include <cstdint>
+
 static __device__ __forceinline__ float op_abs(float x) {
     return fabsf(x);
 }
@@ -346,6 +348,28 @@ static void unary_gated_cuda(const T * x, const T * g, T * dst, const int64_t k,
     const int64_t num_blocks = (k + CUDA_GLU_BLOCK_SIZE - 1) / CUDA_GLU_BLOCK_SIZE;
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params((dim3)num_blocks, CUDA_GLU_BLOCK_SIZE, 0, stream);
     ggml_cuda_kernel_launch(unary_gated_op_kernel<op, T>, launch_params, x, g, dst, k, n, o0, o1);
+}
+
+// fully contiguous F32 unary+mul: 4 values per thread, no per-element div/mod, same FP32 op(x)*g arithmetic
+// The allocator can reuse either input buffer for the output.
+template <float (*op)(float)>
+static __global__ void unary_mul_f32_vec4_kernel(const float4 * x, const float4 * g, float4 * dst, const int64_t k4) {
+    ggml_cuda_pdl_lc();
+    const int64_t i = int64_t(blockDim.x)*blockIdx.x + threadIdx.x;
+
+    if (i >= k4) {
+        return;
+    }
+
+    ggml_cuda_pdl_sync();
+    const float4 a = x[i];
+    const float4 b = g[i];
+    float4 r;
+    r.x = op(a.x) * b.x;
+    r.y = op(a.y) * b.y;
+    r.z = op(a.z) * b.z;
+    r.w = op(a.w) * b.w;
+    dst[i] = r;
 }
 
 template <float (*op)(float)>
@@ -750,6 +774,19 @@ static void ggml_cuda_op_unary_mul_impl(ggml_backend_cuda_context & ctx, ggml_te
     const int64_t nc = unary_src->ne[0];
     const int64_t unary_stride = unary_src->nb[1];
     const int64_t other_stride = other_src->nb[1];
+
+    if (unary_src->type == GGML_TYPE_F32 && k % 4 == 0 &&
+        ggml_is_contiguous(unary_src) && ggml_is_contiguous(other_src) && ggml_is_contiguous(mul_node) &&
+        ((uintptr_t) unary_src->data & 15) == 0 && ((uintptr_t) other_src->data & 15) == 0 &&
+        ((uintptr_t) mul_node->data & 15) == 0) {
+        const int64_t k4 = k / 4;
+        const int64_t num_blocks = (k4 + CUDA_GLU_BLOCK_SIZE - 1) / CUDA_GLU_BLOCK_SIZE;
+        const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params((dim3)num_blocks, CUDA_GLU_BLOCK_SIZE, 0, stream);
+        ggml_cuda_kernel_launch(unary_mul_f32_vec4_kernel<op>, launch_params,
+                                (const float4 *) unary_src->data, (const float4 *) other_src->data,
+                                (float4 *) mul_node->data, k4);
+        return;
+    }
 
     if (unary_src->type == GGML_TYPE_F16) {
         unary_gated_cuda<op>((const half *) unary_src->data, (const half *) other_src->data,

@@ -91,6 +91,7 @@ public:
 
         for (uint32_t s = 0; s < LLAMA_MAX_SEQ; ++s) {
             seq_pos[s].clear();
+            seq_pos_duplicates[s] = 0;
             std::fill(seq_bits[s].begin(), seq_bits[s].end(), 0);
         }
     }
@@ -384,12 +385,29 @@ public:
         return seq[i].test(seq_id);
     }
 
+    uint64_t seq_get_mask64(uint32_t i) const {
+        static_assert(LLAMA_MAX_SEQ >= 64, "LLAMA_MAX_SEQ must be >= 64");
+        assert(i < pos.size());
+        if (pos[i] == -1) {
+            return 0;
+        }
+        static const seq_set_t lo64_mask = ~seq_set_t(0) >> (LLAMA_MAX_SEQ - 64);
+        return (seq[i] & lo64_mask).to_ullong();
+    }
+
     // the (pos, cell) pairs of sequence seq_id, ordered by position
     const std::set<std::pair<llama_pos, uint32_t>> & seq_pos_get(llama_seq_id seq_id) const {
         assert(seq_id >= 0);
         assert(seq_id < LLAMA_MAX_SEQ);
 
         return seq_pos[seq_id];
+    }
+
+    bool seq_pos_is_unique(llama_seq_id seq_id) const {
+        assert(seq_id >= 0);
+        assert(seq_id < LLAMA_MAX_SEQ);
+
+        return seq_pos_duplicates[seq_id] == 0;
     }
 
     // the token of the cell of sequence seq_id at the largest position <= p
@@ -687,7 +705,11 @@ private:
     //  - during performing a cache reuse via (rm + add)
     //  - some vision models have input embeddings with repeating positions
     //
-    std::set<std::pair<llama_pos, uint32_t>> seq_pos[LLAMA_MAX_SEQ];
+    using seq_positions = std::set<std::pair<llama_pos, uint32_t>>;
+    seq_positions seq_pos[LLAMA_MAX_SEQ];
+
+    // Number of cells in excess of one per position.
+    uint32_t seq_pos_duplicates[LLAMA_MAX_SEQ] = {};
 
     // bit i of seq_bits[s] is set if cell i carries sequence s (the transpose of `seq`), used to build the cell lists
     // allocated on the first cell of the sequence, so the copies made by cp() never allocate it
@@ -695,16 +717,26 @@ private:
 
     // helper functions for updating `seq_pos` and `seq_bits`, once cell at a time:
 
+    static bool seq_pos_has_duplicate(const seq_positions & positions, seq_positions::const_iterator it) {
+        const auto next = std::next(it);
+        return (next != positions.end() && next->first == it->first) ||
+               (it != positions.begin() && std::prev(it)->first == it->first);
+    }
+
     void seq_pos_dec(llama_seq_id s, uint32_t i) {
-        const auto n = seq_pos[s].erase({ pos[i], i });
-        assert(n == 1);
-        GGML_UNUSED(n);
+        auto & positions = seq_pos[s];
+        const auto it = positions.find({ pos[i], i });
+        assert(it != positions.end());
+        seq_pos_duplicates[s] -= seq_pos_has_duplicate(positions, it);
+        positions.erase(it);
 
         seq_bits[s][i/64] &= ~(1ull << (i%64));
     }
 
     void seq_pos_inc(llama_seq_id s, uint32_t i) {
-        seq_pos[s].insert({ pos[i], i });
+        auto & positions = seq_pos[s];
+        const auto [it, inserted] = positions.insert({ pos[i], i });
+        seq_pos_duplicates[s] += inserted && seq_pos_has_duplicate(positions, it);
 
         if (seq_bits[s].empty()) {
             seq_bits[s].assign((pos.size() + 63)/64, 0);

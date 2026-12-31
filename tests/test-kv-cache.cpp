@@ -1,7 +1,10 @@
 #include "llama-kv-cache.h"
+#include "llama-kv-cache-iswa.h"
 #include "llama-model.h"
 
 #include <algorithm>
+#include <cstdlib>
+#include <initializer_list>
 #include <numeric>
 #include <string>
 #include <vector>
@@ -269,6 +272,91 @@ int main() {
             GGML_ASSERT(kv.seq_pos_min(0) == kv.seq_pos_min(1));
             GGML_ASSERT(kv.seq_pos_max(0) - kv.seq_pos_min(0) + 1 >= (llama_pos) n_swa);
         }
+    }
+
+    // A standard causal SWA window can contain more cells than positions after a sequence edit.
+    {
+        std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+        init_model(*model, 2);
+        auto & hparams = model->hparams;
+        hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
+        hparams.n_swa = 2;
+        hparams.n_embd_head_k_swa = hparams.n_embd_head_k_full;
+        hparams.n_embd_head_v_swa = hparams.n_embd_head_v_full;
+        hparams.set_swa_pattern(2);
+
+        llama_kv_cache_iswa kv(*model, false, GGML_TYPE_F16, GGML_TYPE_F16,
+                false, false, false, true, 256, 2, 16, nullptr, nullptr, nullptr, nullptr);
+        llama_batch_allocr balloc(1);
+
+        auto add = [&](std::initializer_list<llama_pos> positions, uint32_t n_seqs = 1) {
+            auto ubatch = balloc.ubatch_reserve(positions.size()/n_seqs, n_seqs);
+            std::copy(positions.begin(), positions.end(), ubatch.pos);
+            for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+                ubatch.n_seq_id[i] = 1;
+                ubatch.seq_id[i] = &ubatch.seq_id_unq[i/ubatch.n_seq_tokens];
+            }
+
+            auto slots_base = kv.get_base()->prepare({ ubatch });
+            auto slots_swa  = kv.get_swa()->prepare({ ubatch });
+            GGML_ASSERT(!slots_base.empty() && !slots_swa.empty());
+            auto mctx = std::make_unique<llama_kv_cache_iswa_context>(&kv, std::move(slots_base),
+                    std::move(slots_swa), std::vector<llama_ubatch>{ ubatch });
+            GGML_ASSERT(mctx->apply());
+            return mctx;
+        };
+
+        const auto initial = add({ 0, 1 });
+        GGML_ASSERT(initial->get_swa()->get_n_kv_max_swa() == 2);
+        const llama_kv_cache_iswa_context reserve(&kv);
+        GGML_ASSERT(reserve.get_swa()->get_n_kv_max_swa() == 0);
+
+        llm_graph_result graph(64);
+        llm_graph_params params = {};
+        params.model = model.get();
+        params.mctx = initial.get();
+        params.ubatch = initial->get_ubatch();
+        params.res = &graph;
+        params.cparams.flash_attn = true;
+        params.cparams.causal_attn = true;
+        params.cparams.kv_unified = true;
+
+        const llm_graph_context graph_ctx(params);
+        auto * inp = graph_ctx.build_attn_inp_kv_iswa();
+        auto * q = ggml_new_tensor_3d(graph_ctx.ctx0, GGML_TYPE_F32, hparams.n_embd_head_k_swa, 1, params.ubatch.n_tokens);
+        graph_ctx.build_attn(inp, nullptr, nullptr, q, nullptr, nullptr, nullptr, nullptr, nullptr, 1.0f, 0);
+
+        const char * mode = std::getenv("LLAMA_SWA_KV_MAX");
+        const bool bound_enabled = !mode || !mode[0] || std::atoi(mode) > 0;
+        GGML_ASSERT(graph.get_fused_nodes().size() == 1);
+        GGML_ASSERT(graph.get_fused_nodes().front().tensor->op_params[4] == (bound_enabled ? 2 : 0));
+        GGML_ASSERT(graph.can_reuse(params));
+
+        kv.seq_div(0, 0, 2, 2);
+        const auto divided = add({ 1, 2 });
+        // The query at position 1 sees two cells at position 0 and one at position 1.
+        std::vector<uint32_t> visible;
+        kv.get_swa()->get_cells_in_pos_range(0, 0, 2, divided->get_swa()->get_n_kv(), visible);
+        GGML_ASSERT(visible.size() == 3);
+        GGML_ASSERT(divided->get_swa()->get_n_kv_max_swa() == 0);
+        GGML_ASSERT(divided->get_swa()->get_n_kv() == initial->get_swa()->get_n_kv());
+        params.mctx = divided.get();
+        params.ubatch = divided->get_ubatch();
+        GGML_ASSERT(graph.can_reuse(params) == !bound_enabled);
+
+        GGML_ASSERT(kv.seq_rm(0, 0, 1));
+        const auto unique = add({ 3, 4 });
+        GGML_ASSERT(unique->get_swa()->get_n_kv_max_swa() == 2);
+        params.mctx = unique.get();
+        params.ubatch = unique->get_ubatch();
+        GGML_ASSERT(graph.can_reuse(params));
+
+        GGML_ASSERT(add({ 5, 6, 0, 0 }, 2)->get_swa()->get_n_kv_max_swa() == 0);
+        GGML_ASSERT(add({ 7, 8 })->get_swa()->get_n_kv_max_swa() == 2);
+        kv.seq_add(0, 8, 9, -1);
+        GGML_ASSERT(add({ 9, 10 })->get_swa()->get_n_kv_max_swa() == 0);
+        kv.clear(false);
+        GGML_ASSERT(add({ 0, 1 })->get_swa()->get_n_kv_max_swa() == 2);
     }
 
     llama_backend_free();

@@ -215,6 +215,7 @@ struct test_gated_delta_net : public test_case {
     const float   g_min;
 
     const ggml_type type_qkv; // type of q, k and v
+    const int64_t snapshot_slots;
 
     std::string vars() override {
         std::string s = VARS_TO_STR12(type, head_count, head_size, n_seq_tokens, n_seqs, v_repeat, permuted, kda, correlated, padded_v, padded_q, permuted_k);
@@ -223,6 +224,9 @@ struct test_gated_delta_net : public test_case {
         }
         if (type_qkv != type) {
             s += "," + VAR_TO_STR(type_qkv);
+        }
+        if (snapshot_slots != 1) {
+            s += "," + VAR_TO_STR(snapshot_slots);
         }
         return s;
     }
@@ -237,10 +241,10 @@ struct test_gated_delta_net : public test_case {
     test_gated_delta_net(ggml_type type = GGML_TYPE_F32,
             int64_t head_count = 4, int64_t head_size = 16, int64_t n_seq_tokens = 1, int64_t n_seqs = 1,
             int v_repeat = 1, bool permuted = false, bool kda = false, bool correlated = false, bool padded_v = false, bool padded_q = false, bool permuted_k = false, float g_min = -20.0f,
-            ggml_type type_qkv = GGML_TYPE_F32)
+            ggml_type type_qkv = GGML_TYPE_F32, int64_t snapshot_slots = 1)
         : type(type), head_count(head_count), head_size(head_size), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs),
           v_repeat(v_repeat), permuted(permuted), kda(kda), correlated(correlated), padded_v(padded_v), padded_q(padded_q), permuted_k(permuted_k), g_min(g_min),
-          type_qkv(type_qkv) {}
+          type_qkv(type_qkv), snapshot_slots(snapshot_slots) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * q;
@@ -295,8 +299,18 @@ struct test_gated_delta_net : public test_case {
             k_permuted = ggml_permute(ctx, k_permuted, 0, 2, 1, 3);
             k = ggml_cpy(ctx, k, k_permuted);
         }
-        ggml_tensor * out   = ggml_gated_delta_net_ext(ctx, q, k, v, g, beta, state, nullptr, nullptr, nullptr, nullptr, false);
-        return out;
+        if (snapshot_slots == 1) {
+            return ggml_gated_delta_net_ext(ctx, q, k, v, g, beta, state, nullptr, nullptr, nullptr, nullptr, false);
+        }
+        // Only the legacy API exposes a multi-snapshot output.
+#if defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
+        return ggml_gated_delta_net(ctx, q, k, v, g, beta, state, snapshot_slots);
+#if defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
     }
 
     void initialize_tensors(ggml_context * ctx) override {
@@ -680,6 +694,10 @@ void add_eval_cases_recurrent(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 3, 128, 129, 1, 1, false, false, false, true));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, 4095, 1, 2));
 
+    // At K == n_tokens the legacy API guarantees every rollback snapshot.
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, 65, 1, 1, false, false, false, false, false, false,
+        -20.0f, GGML_TYPE_F32, /* snapshot_slots = */ 65));
+
     // Correlated keys, high beta, and weak decay stress the chunked triangular solve.
     for (int64_t n_tokens : {64, 65, 257}) {
         test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, n_tokens, 1, 1, false, false, true));
@@ -704,6 +722,123 @@ void add_eval_cases_recurrent(std::vector<std::unique_ptr<test_case>> & test_cas
         for (int64_t h : { 4 * 128 / s, 64 * 128 / s }) {
             test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, h, s, 37, 1, 1, false, false, false, false, false, false, /*g_min=*/-0.05f));
             test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, h, s, 37, 1, 1, false, true,  false, false, false, false, /*g_min=*/-0.05f));
+        }
+    }
+    // NemoChonk compact 24-head Householder-3 layout (d=128, v_active=64, r=3, compact q, narrow/packed v)
+    struct test_gated_delta_net_nemochonk : public test_case {
+        const int64_t head_count;
+        const int64_t head_size;
+        const int64_t v_active;
+        const int64_t n_tokens;
+        const int64_t n_seqs;
+        const bool    skip_dead_zero;
+
+        test_gated_delta_net_nemochonk(int64_t n_tokens, int64_t n_seqs = 1, bool skip_dead_zero = false,
+                int64_t head_count = 24, int64_t head_size = 128, int64_t v_active = 64)
+            : head_count(head_count), head_size(head_size), v_active(v_active),
+              n_tokens(n_tokens), n_seqs(n_seqs), skip_dead_zero(skip_dead_zero) {}
+
+        std::string op_desc(ggml_tensor *) override { return "GATED_DELTA_NET"; }
+        test_group group(ggml_tensor *) override { return TEST_GROUP_RECURRENT; }
+        bool run_whole_graph() override { return skip_dead_zero; }
+        std::string vars() override {
+            return VARS_TO_STR6(head_count, head_size, v_active, n_tokens, n_seqs, skip_dead_zero);
+        }
+
+        ggml_tensor * build_graph(ggml_context * ctx) override {
+            const int64_t r       = 3;
+            const int64_t n_steps = n_tokens * r;
+
+            ggml_tensor * q     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, head_size, head_count, n_tokens, n_seqs);
+            ggml_tensor * k     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, head_size, head_count, n_steps,  n_seqs);
+            ggml_tensor * v     = n_seqs == 1
+                ? ggml_new_tensor_4d(ctx, GGML_TYPE_F32, v_active, head_count, r, n_tokens)
+                : ggml_new_tensor_4d(ctx, GGML_TYPE_F32, v_active, head_count, n_steps, n_seqs);
+            ggml_tensor * g     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, head_count, n_steps, n_seqs);
+            ggml_tensor * beta  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, head_count, n_steps, n_seqs);
+            ggml_tensor * state = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, head_size, head_size, head_count, n_seqs);
+
+            ggml_set_name(q,     "q");
+            ggml_set_name(k,     "k");
+            ggml_set_name(v,     "v");
+            ggml_set_name(g,     "g");
+            ggml_set_name(beta,  "beta");
+            ggml_set_name(state, "state");
+
+            q = ggml_l2_norm(ctx, q, 1e-6f);
+            k = ggml_l2_norm(ctx, k, 1e-6f);
+
+            ggml_tensor * gdn = ggml_gated_delta_net_ext(ctx, q, k, v, g, beta, state, nullptr, nullptr, nullptr, nullptr, false);
+            gdn->op_params[3] = (int32_t) v_active;
+            gdn->op_params[4] = (int32_t) r;
+            gdn->op_params[5] = skip_dead_zero ? 1 : 0;
+
+            if (!skip_dead_zero) {
+                return gdn;
+            }
+
+            // Slice only the live attention outputs (col < v_active, hh == r - 1) and the full recurrent state tail.
+            ggml_tensor * attn_raw = ggml_view_3d(ctx, gdn, head_size, head_count, n_steps * n_seqs,
+                    head_size * sizeof(float), head_size * head_count * sizeof(float), 0);
+            ggml_tensor * attn_live = ggml_view_3d(ctx, attn_raw, v_active, head_count, n_tokens * n_seqs,
+                    attn_raw->nb[1], r * attn_raw->nb[2], (r - 1) * attn_raw->nb[2]);
+            ggml_tensor * attn_flat = ggml_reshape_1d(ctx, ggml_cont(ctx, attn_live), v_active * head_count * n_tokens * n_seqs);
+            ggml_tensor * state_raw = ggml_view_1d(ctx, gdn, head_size * head_size * head_count * n_seqs,
+                    (size_t) head_size * head_count * n_steps * n_seqs * sizeof(float));
+            return ggml_concat(ctx, attn_flat, state_raw, 0);
+        }
+
+        void initialize_tensors(ggml_context * ctx) override {
+            std::mt19937 gen(0x4E43484B);
+            std::uniform_real_distribution<float> dis_g(-0.25f, -1e-4f);
+            std::uniform_real_distribution<float> dis_s(-1.0f, 1.0f);
+            for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+                if (ggml_is_view_op(t->op)) {
+                    continue;
+                }
+                if (strcmp(t->name, "g") == 0) {
+                    // Householder rank-3 applies decay on step 0 and 0.0f on steps 1 and 2.
+                    std::vector<float> data(ggml_nelements(t), 0.0f);
+                    const int64_t n_steps = n_tokens * 3;
+                    for (int64_t s = 0; s < n_seqs; ++s) {
+                        for (int64_t step = 0; step < n_steps; step += 3) {
+                            for (int64_t h = 0; h < head_count; ++h) {
+                                data[(s * n_steps + step) * head_count + h] = dis_g(gen);
+                            }
+                        }
+                    }
+                    ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(float));
+                } else if (strcmp(t->name, "beta") == 0) {
+                    init_tensor_uniform(t, 0.0f, 1.0f);
+                } else if (strcmp(t->name, "v") == 0) {
+                    init_tensor_uniform(t, -0.3f, 5.0f);
+                } else if (strcmp(t->name, "state") == 0) {
+                    // Recurrent cache columns >= v_active are zero-initialized and remain zero.
+                    std::vector<float> data(ggml_nelements(t), 0.0f);
+                    for (int64_t s = 0; s < n_seqs; ++s) {
+                        for (int64_t h = 0; h < head_count; ++h) {
+                            const int64_t base = (s * head_count + h) * head_size * head_size;
+                            for (int64_t j = 0; j < v_active; ++j) {
+                                for (int64_t i = 0; i < head_size; ++i) {
+                                    data[base + j * head_size + i] = dis_s(gen);
+                                }
+                            }
+                        }
+                    }
+                    ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(float));
+                } else {
+                    init_tensor_uniform(t);
+                }
+            }
+        }
+    };
+
+    for (bool skip_dead_zero : {false, true}) {
+        for (int64_t t : {1, 4, 32, 256}) {
+            test_cases.emplace_back(new test_gated_delta_net_nemochonk(t, 1, skip_dead_zero));
+        }
+        for (int64_t t : {1, 4}) {
+            test_cases.emplace_back(new test_gated_delta_net_nemochonk(t, 4, skip_dead_zero));
         }
     }
 }

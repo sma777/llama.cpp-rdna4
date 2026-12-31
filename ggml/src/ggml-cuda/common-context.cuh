@@ -3,6 +3,7 @@
 #include "common.cuh"
 
 #include <array>
+#include <deque>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -185,6 +186,73 @@ struct ggml_backend_cuda_context {
     int device;
     std::string name;
     cudaEvent_t copy_event = nullptr;
+
+    // Race-free async SDMA upload stream for large H2D weight/MoE-bank copies (GGML_CUDA_MOE_SDMA_SAFE)
+    static constexpr int SDMA_EV_RING = 16;
+    cudaStream_t sdma_stream    = nullptr;
+    cudaEvent_t  sdma_done_evs[SDMA_EV_RING] = {};
+    cudaEvent_t  sdma_war_evs[SDMA_EV_RING]  = {};
+    int          sdma_cur_ev    = 0;
+    int          sdma_done_next = 0;
+    int          sdma_war_next  = 0;
+    bool         sdma_in_flight    = false;
+    bool         sdma_cur_ev_dirty = false;
+    bool         sdma_need_war     = false;
+    const void * sdma_cur_tensor_base = nullptr;
+    struct sdma_range {
+        uintptr_t lo;
+        uintptr_t hi;
+        int       ev_idx;
+    };
+    std::vector<sdma_range> sdma_pending;
+    struct sdma_addr_range {
+        uintptr_t lo;
+        uintptr_t hi;
+    };
+    std::vector<sdma_addr_range> sdma_main_ranges;
+
+    // Chunked MoE prefill streaming ring buffer (GGML_CUDA_MOE_STREAM_RING)
+    static constexpr int MOE_RING_MAX_SLOTS  = 4;
+    static constexpr int MOE_RING_HOST_SLOTS = 512;
+    using moe_cache_lookup_fn_t = bool (*)(ggml_backend_t, const ggml_tensor *, void **, const int32_t **, int32_t *, void *);
+    struct moe_ring_chunk {
+        const ggml_tensor * node;
+        int e_start;
+        int e_end;
+        int slot;
+        const char *    bank_ptr   = nullptr;
+        const int32_t * expert_loc = nullptr;
+    };
+    struct moe_ring_state {
+        cudaEvent_t ready_evs[MOE_RING_MAX_SLOTS] = {};
+        cudaEvent_t free_evs[MOE_RING_MAX_SLOTS]  = {};
+        bool        evs_init = false;
+
+        int32_t *   loc_dev[MOE_RING_MAX_SLOTS]        = {};
+        int32_t *   loc_host_pool                      = nullptr; // MOE_RING_HOST_SLOTS * loc_cap pinned ints
+        cudaEvent_t loc_host_evs[MOE_RING_HOST_SLOTS]  = {};
+        bool        loc_host_used[MOE_RING_HOST_SLOTS] = {};
+        bool        loc_evs_init                       = false;
+        int         loc_cap                            = 0;
+        int         loc_host_cursor                    = 0;
+
+        char * base_ptr     = nullptr;
+        size_t slot_stride  = 0;
+        int    n_slots      = 0;
+        int    chunk_exp    = 0;
+        int    next_slot    = 0;
+        bool   slot_used[MOE_RING_MAX_SLOTS] = {};
+        std::deque<moe_ring_chunk>       prefetched;
+        std::vector<const ggml_tensor *> upcoming_nodes;
+        size_t prefetch_node_idx = 0;
+        int    prefetch_next_e   = 0;
+
+        std::unordered_map<const ggml_tensor *, ggml_tensor *> scratch_map;
+
+        moe_cache_lookup_fn_t cache_lookup_fn = nullptr;
+        void *                cache_lookup_ud = nullptr;
+        ggml_backend_t        owner_backend   = nullptr;
+    } moe_ring;
 
     cudaStream_t streams[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
     cublasHandle_t cublas_handles[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};

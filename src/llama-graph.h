@@ -5,6 +5,7 @@
 #include "llama-hparams.h"
 #include "llama-adapter.h"
 #include "llama-ext.h"
+#include "llama-moe-cache.h"
 
 #include <cstdint>
 #include <cstdlib>
@@ -599,6 +600,8 @@ public:
     llm_attn_mask self_attn_mask;
     llm_attn_mask self_attn_mask_swa;
 
+    int32_t n_kv_max_swa = -1; // -1 when the graph does not depend on the bound
+
     std::vector<ggml_tensor *> self_k_rot;
     std::vector<ggml_tensor *> self_v_rot;
 
@@ -635,6 +638,8 @@ public:
 
     llm_attn_mask self_attn_mask;
     llm_attn_mask self_attn_mask_swa;
+
+    int32_t n_kv_max_swa = -1; // -1 when the graph does not depend on the bound
 
     std::vector<ggml_tensor *> self_k_rot;
     std::vector<ggml_tensor *> self_k_rot_swa;
@@ -1054,6 +1059,10 @@ public:
     // return true if the graph was updated and can be reused
     bool can_reuse(const llm_graph_params & params);
 
+    // true if a graph built with the new parameters would have the same topology as the existing graph,
+    // the first check of can_reuse, which does not depend on the state of the memory
+    bool allow_reuse(const llm_graph_params & params) const { return this->params.allow_reuse(params); }
+
     llm_graph_input_i * add_input(llm_graph_input_ptr input);
 
     void add_fused_node(llm_graph_fused_node result);
@@ -1065,6 +1074,9 @@ public:
     const std::vector<llm_graph_fused_node> & get_fused_nodes() const { return fused_nodes; }
 
     void set_params(const llm_graph_params & params);
+
+    // the scheduler the graph was built for
+    ggml_backend_sched_t get_sched() const { return params.sched; }
 
     // important graph nodes
     ggml_tensor * t_inp_tokens  = nullptr;
@@ -1298,6 +1310,34 @@ struct llm_graph_context {
                      int   il) const;
 
     // build MoE FFN without bias tensors
+    struct moe_routing {
+        ggml_tensor *          selected_experts = nullptr;
+        ggml_tensor *          weights          = nullptr;
+        llama_moe_cache_lookup cache            = {};
+        bool                   valid            = false;
+    };
+
+    moe_routing build_moe_ffn_route(
+             ggml_tensor * cur,
+             ggml_tensor * gate_inp,
+             ggml_tensor * gate_inp_b,
+             ggml_tensor * up_exps,
+             ggml_tensor * up_exps_b,
+             ggml_tensor * gate_exps,
+             ggml_tensor * gate_exps_b,
+             ggml_tensor * down_exps,
+             ggml_tensor * exp_probs_b,
+                 int64_t   n_expert,
+                 int64_t   n_expert_used,
+                    bool   norm_w,
+                   float   w_scale,
+            llama_expert_gating_func_type gating_op,
+                     int   il,
+             ggml_tensor * probs_in = nullptr,
+             ggml_tensor * gate_up_exps = nullptr,
+             ggml_tensor * gate_up_exps_b = nullptr,
+             ggml_tensor * selected_experts_in = nullptr) const;
+
     ggml_tensor * build_moe_ffn(
              ggml_tensor * cur,
              ggml_tensor * gate_inp,
@@ -1316,7 +1356,8 @@ struct llm_graph_context {
              ggml_tensor * gate_up_exps = nullptr,
              ggml_tensor * selected_experts_in = nullptr,
              ggml_tensor * post_exp_norm = nullptr,
-                   float   post_exp_norm_eps = 1e-5f) const;
+                   float   post_exp_norm_eps = 1e-5f,
+       const moe_routing * routing_in = nullptr) const;
 
     ggml_tensor * build_moe_ffn(
              ggml_tensor * cur,
@@ -1341,7 +1382,8 @@ struct llm_graph_context {
              ggml_tensor * gate_up_exps_b = nullptr,
              ggml_tensor * selected_experts_in = nullptr,
              ggml_tensor * post_exp_norm = nullptr,
-                   float   post_exp_norm_eps = 1e-5f) const;
+                   float   post_exp_norm_eps = 1e-5f,
+       const moe_routing * routing_in = nullptr) const;
 
     //
     // inputs
@@ -1424,7 +1466,8 @@ struct llm_graph_context {
                   float   kq_scale,
                     int   il,
             ggml_tensor * mask  = nullptr,
-            ggml_tensor * top_k = nullptr) const;
+            ggml_tensor * top_k = nullptr,
+                int64_t   n_kv_max = 0) const;
 
     llm_graph_input_attn_k  * build_attn_inp_k() const;
 

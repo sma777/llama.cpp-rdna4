@@ -46,11 +46,13 @@ static __global__ void dequantize_block(const void * __restrict__ vx, dst_t * __
 }
 
 // has_rows: rows of k elements, block (x, y) converts part y of row rows[x] (row 0 for x == n_rows, nothing for negative entries)
+constexpr int CUDA_Q8_0_F16_BLOCK_SIZE = 128;
+
 template <bool need_check, bool has_rows>
 static __global__ void dequantize_block_q8_0_f16(const void * __restrict__ vx, half * __restrict__ y, const int64_t k,
         const int32_t * __restrict__ rows, const int64_t n_rows) {
 #if __CUDA_ARCH__ >= GGML_CUDA_CC_PASCAL
-    constexpr int nint = CUDA_Q8_0_NE_ALIGN/sizeof(int) + WARP_SIZE;
+    constexpr int nint = (CUDA_Q8_0_NE_ALIGN / QK8_0) * (int) sizeof(block_q8_0) / (int) sizeof(int);
 
     const int64_t i01   = has_rows && blockIdx.x < n_rows ? rows[blockIdx.x] : 0;
     const int64_t ipart = has_rows ? blockIdx.y : blockIdx.x;
@@ -61,35 +63,46 @@ static __global__ void dequantize_block_q8_0_f16(const void * __restrict__ vx, h
 
     const int64_t   i0 = CUDA_Q8_0_NE_ALIGN*ipart;
     const int * x0 = ((const int *) vx) + i01*(k/QK8_0)*sizeof(block_q8_0)/sizeof(int) + ipart * nint;
-    half2 * y2 = (half2 *) (y + i01*k + i0);
+    half * y0 = y + i01*k + i0;
 
     __shared__ int vals[nint];
 
 #pragma unroll
-    for (int ix0 = 0; ix0 < nint; ix0 += WARP_SIZE) {
-        if (need_check && i0*sizeof(block_q8_0)/QK8_0 + sizeof(int)*(ix0 + threadIdx.x) >= k*sizeof(block_q8_0)/QK8_0) {
+    for (int ix0 = 0; ix0 < nint; ix0 += CUDA_Q8_0_F16_BLOCK_SIZE) {
+        const int ix = ix0 + threadIdx.x;
+        if (ix >= nint) {
             break;
         }
-
-        const int ix = ix0 + threadIdx.x;
+        if (need_check && i0*sizeof(block_q8_0)/QK8_0 + sizeof(int)*ix >= k*sizeof(block_q8_0)/QK8_0) {
+            break;
+        }
         vals[ix] = x0[ix];
     }
 
     __syncthreads();
 
+    // 4-warp coalesced write: each thread converts 8 contiguous elements inside one block_q8_0 -> single 16 B store
+    static_assert(CUDA_Q8_0_NE_ALIGN % (8 * CUDA_Q8_0_F16_BLOCK_SIZE) == 0, "bad align");
 #pragma unroll
-    for (int iy = 0; iy < CUDA_Q8_0_NE_ALIGN; iy += 2*WARP_SIZE) {
-        if (need_check && i0 + iy + 2*threadIdx.x >= k) {
+    for (int iy = 0; iy < CUDA_Q8_0_NE_ALIGN; iy += 8 * CUDA_Q8_0_F16_BLOCK_SIZE) {
+        const int e = iy + 8 * threadIdx.x;
+        if (need_check && i0 + e >= k) {
             return;
         }
 
-        const half * b0 = ((const half  *) vals) + (sizeof(block_q8_0)/sizeof(half)) * ((iy + 2*threadIdx.x)/QK8_0);
-        const half    d = *b0;
-        struct alignas(2) i8x2 { int8_t x, y; };
-        i8x2 qs;
-        ggml_cuda_memcpy_1<2>(&qs, (const int8_t *) (b0 + 1) + 2*(threadIdx.x % (QK8_0/2)));
+        const half * b0 = ((const half *) vals) + (sizeof(block_q8_0)/sizeof(half)) * (e / QK8_0);
+        const half2  d2 = __half2half2(*b0);
+        int8_t qs[8];
+        memcpy(qs, (const int8_t *) (b0 + 1) + (e % QK8_0), sizeof(qs));
 
-        y2[iy/2 + threadIdx.x] = __hmul2(make_half2(qs.x, qs.y), __half2half2(d));
+        half2 out[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            out[j] = __hmul2(make_half2(qs[2*j + 0], qs[2*j + 1]), d2);
+        }
+        uint4 v16;
+        memcpy(&v16, out, sizeof(v16));
+        ((uint4 *) y0)[e / 8] = v16;
     }
 #else
     GGML_UNUSED_VARS(vx, y, k, rows, n_rows);
@@ -284,10 +297,10 @@ static void dequantize_block_q8_0_f16_cuda(const void * __restrict__ vx, half * 
     const int num_blocks = (k + CUDA_Q8_0_NE_ALIGN - 1) / CUDA_Q8_0_NE_ALIGN;
     if (k % CUDA_Q8_0_NE_ALIGN == 0) {
         const bool need_check = false;
-        dequantize_block_q8_0_f16<need_check, false><<<num_blocks, WARP_SIZE, 0, stream>>>(vx, y, k, nullptr, 0);
+        dequantize_block_q8_0_f16<need_check, false><<<num_blocks, CUDA_Q8_0_F16_BLOCK_SIZE, 0, stream>>>(vx, y, k, nullptr, 0);
     } else {
         const bool need_check = true;
-        dequantize_block_q8_0_f16<need_check, false><<<num_blocks, WARP_SIZE, 0, stream>>>(vx, y, k, nullptr, 0);
+        dequantize_block_q8_0_f16<need_check, false><<<num_blocks, CUDA_Q8_0_F16_BLOCK_SIZE, 0, stream>>>(vx, y, k, nullptr, 0);
     }
 }
 
@@ -305,10 +318,10 @@ static void dequantize_block_q8_0_f16_rows_cuda(const void * vx, half * y, const
     const dim3 num_blocks(n_rows + 1, nparts, 1);
     if (ne00 % CUDA_Q8_0_NE_ALIGN == 0) {
         const bool need_check = false;
-        dequantize_block_q8_0_f16<need_check, true><<<num_blocks, WARP_SIZE, 0, stream>>>(vx, y, ne00, rows, n_rows);
+        dequantize_block_q8_0_f16<need_check, true><<<num_blocks, CUDA_Q8_0_F16_BLOCK_SIZE, 0, stream>>>(vx, y, ne00, rows, n_rows);
     } else {
         const bool need_check = true;
-        dequantize_block_q8_0_f16<need_check, true><<<num_blocks, WARP_SIZE, 0, stream>>>(vx, y, ne00, rows, n_rows);
+        dequantize_block_q8_0_f16<need_check, true><<<num_blocks, CUDA_Q8_0_F16_BLOCK_SIZE, 0, stream>>>(vx, y, ne00, rows, n_rows);
     }
 }
 

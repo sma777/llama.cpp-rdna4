@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <regex>
 #include <string>
@@ -1161,6 +1162,110 @@ struct test_top_k_rows : public test_top_k_mask {
     }
 };
 
+struct test_top_k_live : public test_case {
+    const int64_t ncols;
+    const int64_t k;
+
+    explicit test_top_k_live(int64_t ncols, int64_t k = 17) : ncols(ncols), k(k) {
+        GGML_ASSERT(k >= 7 && ncols >= k + 2);
+    }
+
+    std::string op_desc(ggml_tensor *) override { return "ggml_internal_top_k_live"; }
+    std::string vars() override { return VARS_TO_STR2(ncols, k); }
+    test_group group(ggml_tensor *) override { return TEST_GROUP_ATTENTION; }
+    bool run_whole_graph() override { return true; }
+    double max_err() override { return 0.0; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * scores = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, ncols, 2, 2, 1);
+        ggml_set_name(scores, "scores");
+        ggml_tensor * args[] = { scores };
+        return ggml_custom_4d(ctx, GGML_TYPE_I32, k, 2, 2, 1, args, 1, nullptr, GGML_N_TASKS_MAX,
+                const_cast<char *>("ggml_internal_top_k_live"));
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_case::initialize_tensors(ctx);
+        std::vector<float> scores(4*ncols, -INFINITY);
+        for (int64_t i = 1; i < 8; ++i) {
+            scores[ncols + i*ncols/8] = float(i - 4);
+        }
+        for (int64_t i = 0; i < ncols; ++i) {
+            scores[2*ncols + i] = float(i - ncols/2);
+        }
+        const float nan = std::numeric_limits<float>::quiet_NaN();
+        scores[3*ncols - 1] = nan;
+        scores[3*ncols - 2] = -nan;
+        scores[3*ncols - 3] = nan;
+        std::fill_n(scores.begin() + 3*ncols, k + 1, 0.0f);
+        scores[3*ncols] = INFINITY;
+        scores[3*ncols + 1] = -0.0f;
+        scores[3*ncols + k + 1] = nan;
+        ggml_backend_tensor_set(ggml_get_tensor(ctx, "scores"), scores.data(), 0, scores.size()*sizeof(float));
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        GGML_ASSERT(n == size_t(4*k));
+        std::vector<float> expected(4*k, -1.0f);
+        for (int64_t i = 1; i < 8; ++i) {
+            expected[2*k - 8 + i] = float(i*ncols/8);
+        }
+        for (int64_t i = 0; i < k; ++i) {
+            expected[2*k + i] = float(ncols - 3 - k + i);
+            expected[3*k + i] = float(i);
+        }
+        for (const float * out : {a, b}) {
+            std::vector<float> sorted(n);
+            std::copy_n(out, n, sorted.begin());
+            for (size_t i = 0; i < n; i += size_t(k)) {
+                std::sort(sorted.begin() + i, sorted.begin() + i + k);
+            }
+            if (sorted != expected) {
+                return 1.0;
+            }
+        }
+        return 0.0;
+    }
+};
+
+struct test_top_k_rows_to_mask : public test_case {
+    static constexpr int64_t ncols = 257;
+
+    std::string op_desc(ggml_tensor *) override { return "ggml_internal_top_k_rows_to_mask"; }
+    test_group group(ggml_tensor *) override { return TEST_GROUP_ATTENTION; }
+    bool run_whole_graph() override { return true; }
+    double max_err() override { return 0.0; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * rows = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, ncols, 3, 1, 2);
+        ggml_set_name(rows, "rows");
+        ggml_tensor * args[] = { rows };
+        return ggml_custom_4d(ctx, GGML_TYPE_F16, ncols, 3, 1, 2, args, 1, nullptr, GGML_N_TASKS_MAX,
+                const_cast<char *>("ggml_internal_top_k_rows_to_mask"));
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_case::initialize_tensors(ctx);
+        std::array<int32_t, 4> picks = { -2, 0, -1, 42 };
+        std::vector<int32_t> rows(6*ncols);
+        for (size_t i = 0; i < rows.size(); ++i) {
+            rows[i] = picks[i % picks.size()];
+        }
+        ggml_backend_tensor_set(ggml_get_tensor(ctx, "rows"), rows.data(), 0, rows.size()*sizeof(int32_t));
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        GGML_ASSERT(n == 6*ncols);
+        for (size_t i = 0; i < n; ++i) {
+            const float expected = i % 2 ? 0.0f : -INFINITY;
+            if (a[i] != expected || b[i] != expected) {
+                return 1.0;
+            }
+        }
+        return 0.0;
+    }
+};
+
 // ---- FA vec (Q,NE): forced-config numerical slice (Metal only) ----
 using set_fa_vec_override_t   = void (*)(int, int);
 using clear_fa_vec_override_t = void (*)(void);
@@ -1265,6 +1370,15 @@ bool run_fa_vec_slice(ggml_backend_t backend, ggml_backend_t backend_cpu, const 
 
 void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cases) {
     std::default_random_engine rng(0);
+
+    test_cases.emplace_back(new test_top_k_live(31));
+    test_cases.emplace_back(new test_top_k_live(4097));
+    test_cases.emplace_back(new test_top_k_live(524288));
+    // Production sparse-attention k=2048 (NemoChonk lightning indexer -> top_k_live)
+    test_cases.emplace_back(new test_top_k_live(4097, 2048));
+    test_cases.emplace_back(new test_top_k_live(65536, 2048));
+    test_cases.emplace_back(new test_top_k_live(524288, 2048));
+    test_cases.emplace_back(new test_top_k_rows_to_mask());
 
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
         // blocks with extra cells and scores (k-pool)
@@ -1814,6 +1928,11 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         for (int64_t nb : {1, 8}) {
             test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 3000, 2304, nb, 16, type_KV));
         }
+    }
+    // NemoChonk Q8_0 DKQ=256 GQA=8 sparse kv_rows=2048 across Q=1..8 (covers GGML_CUDA_FATTN_Q8_256_MIN_Q=4 crossover)
+    for (int64_t nb : {1, 2, 3, 4, 8}) {
+        test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 8192, 2048, nb, 1, GGML_TYPE_Q8_0));
+        test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 8192, 2048, nb, 4, GGML_TYPE_Q8_0));
     }
 
     // flash attention with an indexed bias (Inkling 2 relative-position bias)
